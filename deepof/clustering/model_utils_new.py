@@ -144,10 +144,9 @@ class TurtleTeacherCfg:
     teacher_mode: Optional[str] = None
     lambda_regression: float = 1.0
     angle_segments: int = 1  # regression angle view: mean angle per segment of the centre window (1: whole window)
-    # Frames the regression targets are computed from. None: angles and kinematics from the contrastive view, the PCA
-    # views (nodes, edges) from the whole stored window (longer than the view, e.g. 2 s for a 1 s view). n: every view
-    # from the n centre frames (n = contrastive_window: all targets describe the view; smaller: its centre only, the
-    # embedding then describes the centre frames with the rest of the view as context)
+    # Frames the regression targets are computed from. None: every view uses the contrastive view (contrastive_window
+    # centre frames; before 2026-12-04 the PCA views took the whole stored window). n: every view from the n centre
+    # frames (smaller than contrastive_window: targets about the centre, the rest of the view is context)
     regression_target_frames: Optional[int] = None
     # Regression kinematics view (get_graph_dataset(..., include_kinematics=True)): speed and acceleration per animal,
     # mean of log1p(x / median) per segment of the centre window, segments_per_second segments per second of the window
@@ -1213,6 +1212,7 @@ def embedding_per_video(
         exp_conditions=exp_conds,
     )
     embeddings._view_space = projection is not None  # soft_counts_from_embeddings: columns are not standardized
+    embeddings._window_size = int(window_size)  # row i = window of frames i .. i + window_size - 1 (video export)
 
     if softcounts_extraction_method in methods:
         soft_counts = soft_counts_from_embeddings(
@@ -1247,6 +1247,7 @@ def embedding_per_video(
             table_path=table_path,
             exp_conditions=exp_conds,
         )
+        soft_counts._window_size = int(window_size)
 
     if per_animal:  # {animal: table_dict with the videos as keys}; the clusters are the same for all animals
         embeddings, soft_counts = split_per_animal(coordinates, embeddings), split_per_animal(coordinates, soft_counts)
@@ -1275,6 +1276,7 @@ def split_per_animal(coordinates: coordinates, tables: table_dict) -> Dict[str, 
     }
     for table_dict in split.values():
         table_dict._view_space = getattr(tables, "_view_space", False)
+        table_dict._window_size = getattr(tables, "_window_size", None)
     return split
 
 
@@ -1294,6 +1296,7 @@ def pool_per_animal(tables: Dict[str, table_dict]) -> table_dict:
         exp_conditions=None if first._exp_conditions is None else conditions,
     )
     pooled._view_space = getattr(first, "_view_space", False)
+    pooled._window_size = getattr(first, "_window_size", None)
     return pooled
 
 
@@ -1446,6 +1449,10 @@ def soft_counts_from_embeddings(
         soft_counts = soft_counts_dict["behavior_combinations"]
     else:
         soft_counts = deepof.post_hoc.get_gate_entry(soft_counts_dict, extract_pair)
+    try:  # row i = window of frames i .. i + window_size - 1 (video export: deepof.utils.frame_aligned)
+        soft_counts._window_size = int(window_size)
+    except AttributeError:  # pragma: no cover  (not a table dict: the export derives it from the lengths)
+        pass
     return split_per_animal(coordinates, soft_counts) if by_animal else soft_counts
 
 

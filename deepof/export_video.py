@@ -69,6 +69,49 @@ class VideoExportProps:
     marker_radius: int = 3
 
 
+def video_frames(coordinates: coordinates, key: str) -> int:
+    """Number of frames of the video of a table key (per-animal keys "<video>::<animal>" give their video)."""
+    import deepof.data
+    video = key if key in coordinates._tables else str(key).rsplit(deepof.data.PER_ANIMAL_SEP, 1)[0]
+    if video not in coordinates._tables:
+        raise KeyError(f"{key} is not a video of the project ({len(coordinates._tables)} videos).")
+    return int(get_dt(coordinates._tables, video, only_metainfo=True)["num_rows"])
+
+
+def soft_count_windows(coordinates: coordinates, soft_counts: table_dict, window_size: int = None) -> dict:
+    """Frames per row window of every soft count table, to show it frame-aligned (deepof.utils.frame_aligned).
+
+    window_size if given, else the window size the soft counts were extracted with (stored on the table dict by
+    embedding_per_video / soft_counts_from_embeddings), else per table the difference to the video length
+    (frames - rows + 1; 1 for tables with one row per frame). A difference larger than 10 s of frames (a table cut at
+    samples_max) can not be told from a window: such tables are shown unshifted, with one warning.
+
+    Returns:
+        {key: window size} for all keys of soft_counts.
+    """
+    window_size = window_size if window_size is not None else getattr(soft_counts, "_window_size", None)
+    if window_size is not None:
+        if int(window_size) < 1:
+            raise ValueError(f"window_size needs to be >= 1, got {window_size}")
+        return {key: int(window_size) for key in soft_counts.keys()}
+    windows, unknown = {}, []
+    limit = max(1, int(round(10 * coordinates._frame_rate)))
+    for key in soft_counts.keys():
+        rows = int(get_dt(soft_counts, key, only_metainfo=True)["num_rows"])
+        window = video_frames(coordinates, key) - rows + 1
+        if window < 1:
+            raise ValueError(f"The soft counts of {key} have {rows} rows, more than the frames of its video.")
+        if window > limit:
+            unknown.append(key)
+            window = 1
+        windows[key] = window
+    if unknown:
+        warnings.warn(f"The window size of the soft counts of {len(unknown)} videos (e.g. {unknown[0]}) could not be "
+                      "derived from their length (tables cut before the end of the video?): they are shown unshifted. "
+                      "Pass window_size (the model's window_size) to show every row at the centre of its window.")
+    return windows
+
+
 def _filter_videos_by_condition(
     coordinates: coordinates,
     experiment_ids: List[str],
@@ -127,10 +170,13 @@ def output_videos_per_cluster(
     out_path: str = ".",
     roi_mode: str = "mousewise",
     random_state: int = 0,
+    window_sizes: Optional[dict] = None,
 ):
     """
     Generates one consolidated video per behavior, compiled from multiple experiments. If an experiment has more
     matching frames than frame_limit_per_video, whole bouts are drawn at random (seeded with random_state).
+    window_sizes ({experiment: frames per row window}, see soft_count_windows): the tables have one row per window of
+    the model and are shown frame-aligned (deepof.utils.frame_aligned); None: one row per frame.
     """
     # Define the manual progress bar locally as it's a specific workaround
     def _loading_basic(current: int, total: int, bar_length: int = 68):
@@ -180,7 +226,11 @@ def output_videos_per_cluster(
                 cur_tab = get_dt(behavior_dict, exp_id)
                 # Data frame conversion as soft counts get safed as numpy arrays
                 if type(cur_tab)==np.ndarray:
-                    cur_tab=pd.DataFrame(cur_tab,columns=available_behaviors)  
+                    cur_tab=pd.DataFrame(cur_tab,columns=available_behaviors)
+                # One row per window of the model -> one row per frame (row i at the centre of its window)
+                if window_sizes and window_sizes.get(exp_id, 1) > 1:
+                    cur_tab = deepof.utils.frame_aligned(
+                        cur_tab, video_frames(coordinates, exp_id), window_sizes[exp_id])
 
                 # Behavior mask will function as behavior dataframe after float conversion
                 behavior_mask, confidence = deepof.utils.get_behavior_mask_and_confidence(

@@ -536,6 +536,7 @@ def fit_nodes_pca(
     max_samples: Optional[int] = None,
     window_len: Optional[int] = None,
     clean: Optional[Callable] = None,
+    n_social: int = 0,
 ):
     """
     Fits two IncrementalPCAs (clean: target_cleaner applied to positions and speeds first):
@@ -581,6 +582,10 @@ def fit_nodes_pca(
     seen = 0
     for batch in loader:
         x, a, *rest = batch
+        if n_social:
+            if n_social >= x.shape[2]:
+                raise ValueError(f"n_social={n_social} must be smaller than the number of nodes ({x.shape[2]})")
+            x = x[:, :, :-n_social]
         x = _centre_frames(_clean_nodes(x, clean), window_len)  # None: the whole stored window
         B, T, N, F = x.shape
 
@@ -622,6 +627,8 @@ def fit_nodes_pca(
     feats_pos, feats_spd = [], []
     for batch in loader:
         x, a, *rest = batch
+        if n_social:
+            x = x[:, :, :-n_social]
         x = _centre_frames(_clean_nodes(x, clean), window_len)  # None: the whole stored window
         B, T, N, F = x.shape
 
@@ -806,11 +813,13 @@ def _transform_edges(ipca: IncrementalPCA, dataset: BatchDictDataset, batch_size
 
 @torch.no_grad()
 def _transform_nodes(ipca_pos: IncrementalPCA, ipca_spd: IncrementalPCA, dataset: BatchDictDataset, batch_size: int,
-                     window_len: Optional[int], clean: Optional[Callable] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+                     window_len: Optional[int], clean: Optional[Callable] = None,
+                     n_social: int = 0) -> Tuple[torch.Tensor, torch.Tensor]:
     """The positions / speeds views of other samples with the PCAs fitted by fit_nodes_pca."""
     pos, spd = [], []
     for batch in _ordered_loader(dataset, batch_size):
-        x = _centre_frames(_clean_nodes(batch[0], clean), window_len)
+        x = batch[0][:, :, :-n_social] if n_social else batch[0]
+        x = _centre_frames(_clean_nodes(x, clean), window_len)
         pos.append(torch.from_numpy(ipca_pos.transform(x[..., :2].reshape(x.shape[0], -1).float().numpy())).float())
         spd.append(torch.from_numpy(ipca_spd.transform(x[..., 2:3].reshape(x.shape[0], -1).float().numpy())).float())
     return torch.cat(pos, dim=0), torch.cat(spd, dim=0)
@@ -1216,10 +1225,10 @@ def build_regression_targets(
     their overall RMS (components keep their relative variance, so low-variance components do not get inflated). The
     nodes view contributes one view per part (positions, speeds) in teacher_cfg.nodes_view_parts.
 
-    Frames the targets describe: by default the angle and kinematics views use the contrastive view (window_len centre
-    frames) and the PCA views (nodes, edges) the WHOLE stored window (e.g. 60 frames for a 30-frame view). With
-    teacher_cfg.regression_target_frames = n every view uses the n centre frames (n = window_len: PCA views cut to
-    the contrastive view; smaller n: targets about the centre of the window, the rest of the view is context).
+    Frames the targets describe: by default (teacher_cfg.regression_target_frames = None) every view uses the
+    contrastive view (window_len centre frames), so no view leaks frames outside what the model sees. With
+    teacher_cfg.regression_target_frames = n every view uses the n centre frames instead (smaller n: targets about the
+    centre of the window, the rest of the view is context).
 
     Cleaner targets (teacher_cfg.regression_clean_median / _smooth, see target_cleaner): every view is computed from
     the stored windows filtered along the frames; regression_clean_clip q clips every target column to its q / 1 - q
@@ -1244,9 +1253,11 @@ def build_regression_targets(
     # The third array holds the angles, then the kinematics (if included)
     n_angles = len(meta_info["angle_columns"]) if meta_info is not None and len(
         meta_info.get("kinematics_columns", [])) else None
-    pca_frames = teacher_cfg.regression_target_frames  # None: whole stored window
-    if pca_frames is not None:
-        window_len = int(pca_frames)
+    n_social = int((meta_info or {}).get("social_nodes", 0))
+    pca_frames = (int(teacher_cfg.regression_target_frames) if teacher_cfg.regression_target_frames is not None
+                  else int(window_len))
+    if teacher_cfg.regression_target_frames is not None:
+        window_len = pca_frames
         if teacher_cfg.include_angles_view and teacher_cfg.angle_segments > window_len:
             raise ValueError(f"\"angle_segments\"={teacher_cfg.angle_segments} exceeds "
                              f"\"regression_target_frames\"={window_len}")
@@ -1272,8 +1283,10 @@ def build_regression_targets(
         ipca_pos, pca_pos, ipca_spd, pca_spd = fit_nodes_pca(
             train_dataset, n_components_pos=teacher_cfg.pca_nodes_dim, n_components_spd=teacher_cfg.pca_nodes_dim,
             batch_size=teacher_cfg.batch_size_nodes, num_workers=0, window_len=pca_frames, clean=clean,
+            n_social=n_social,
         )
-        other = [_transform_nodes(ipca_pos, ipca_spd, ds, teacher_cfg.batch_size_nodes, pca_frames, clean)
+        other = [_transform_nodes(ipca_pos, ipca_spd, ds, teacher_cfg.batch_size_nodes, pca_frames, clean,
+                                  n_social=n_social)
                  for ds in others]
         views += [(f"nodes_{part}", [v] + [o[i] for o in other])
                   for i, (v, part) in enumerate(((pca_pos, "positions"), (pca_spd, "speeds")))
@@ -1320,7 +1333,6 @@ def build_regression_targets(
             ds, window_len, n_angles, n_segments=n_segments, batch_size=teacher_cfg.batch_size_angles, columns=columns,
             scale=scale, clean=clean) for ds in others]))
         names.append("kinematics")
-    n_social = int((meta_info or {}).get("social_nodes", 0))
     if n_social and teacher_cfg.include_social_view:
         print("\n--- Building the social view for the regression teacher ---")
         n_segments = kinematics_segments(window_len, meta_info["frame_rate"], teacher_cfg.kinematics_segments_per_second)

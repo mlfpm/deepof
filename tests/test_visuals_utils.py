@@ -1085,6 +1085,47 @@ def test_output_videos_per_cluster(tmp_path):
     assert export("long_bouts", min_bout_duration=35) == [0, 0, 2 * expected[2]]  # only the 40 frame bouts
 
 
+def test_soft_count_windows():
+    """Window size of soft count tables: given, stored with them, or the difference to the video length."""
+    coords = SimpleNamespace(_tables={"a": pd.DataFrame(np.zeros((100, 2))), "b": pd.DataFrame(np.zeros((90, 2))),
+                                      "c": pd.DataFrame(np.zeros((1000, 2)))}, _frame_rate=25)
+    windows = deepof.export_video.soft_count_windows
+    soft = TableDict({"a": np.zeros((76, 3)), "b": np.zeros((66, 3))}, typ="soft_counts")
+    assert windows(coords, soft) == {"a": 25, "b": 25}
+    assert windows(coords, soft, window_size=5) == {"a": 5, "b": 5}
+    soft._window_size = 12
+    assert windows(coords, soft) == {"a": 12, "b": 12}  # stored with the soft counts
+    assert windows(coords, TableDict({"a::B": np.zeros((76, 3))}, typ="soft_counts")) == {"a::B": 25}  # per animal
+    assert windows(coords, TableDict({"a": np.zeros((100, 3))}, typ="soft_counts")) == {"a": 1}  # one row per frame
+    with pytest.warns(UserWarning):  # cut at samples_max (991 > 10 s of frames): shown unshifted
+        assert windows(coords, TableDict({"c": np.zeros((10, 3))}, typ="soft_counts")) == {"c": 1}
+    with pytest.raises(ValueError):
+        windows(coords, TableDict({"a": np.zeros((101, 3))}, typ="soft_counts"))
+
+
+def test_output_videos_per_cluster_windows(tmp_path):
+    # Soft counts with one row per window of 5 frames: shown frame-aligned, every cluster keeps all of its rows
+    coords = create_project()
+    n = min(coords.get_table_lengths().values())
+    labels = np.minimum(np.arange(n - 4) // 30, 2)
+    soft_counts = {}
+    for key in coords.get_table_lengths():
+        sc = np.zeros((n - 4, 3), dtype=np.float32)
+        sc[np.arange(n - 4), labels] = 1.0
+        soft_counts[key] = sc
+    soft_counts = deepof.data.TableDict(soft_counts, typ="soft_counts")
+    folder = str(tmp_path / "windows")
+    deepof.export_video.output_videos_per_cluster(
+        coords, exp_conditions=None, behavior_dict=soft_counts, behaviors=None, behaviors_renamed=None,
+        single_output_resolution=(160, 120), out_path=folder, min_bout_duration=1,
+        video_export_config=deepof.export_video.VideoExportConfig(supervised_export=False),
+        window_sizes={key: 5 for key in soft_counts.keys()})
+    counts = _frame_counts(folder)
+    expected = len(soft_counts) * np.bincount(labels, minlength=3)
+    assert [next(v for k, v in counts.items() if k.startswith(f"Behavior=Cluster_{c}_")) for c in range(3)] == list(
+        expected)
+
+
 def test_output_annotated_video(tmp_path):
     # All overlays (arena, ROI, body parts, animal labels, time, counter, binary and continuous behaviors) on selected
     # frames, written in the requested size

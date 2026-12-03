@@ -4003,6 +4003,7 @@ def export_annotated_video(
     exp_conditions: dict = {},
     cluster_names: str = None,
     random_state: int = 0,
+    window_size: int = None,
 ):
     """Export annotated videos from both supervised and unsupervised pipelines.
 
@@ -4033,6 +4034,7 @@ def export_annotated_video(
         exp_conditions (dict): if provided, data coming from a particular condition is used. If not, all conditions are exported. If a dictionary with more than one entry is provided, the intersection of all conditions (i.e. male, stressed) is used.
         cluster_names (dict): dictionary with user-defined names for each cluster (useful to output interpretation).
         random_state (int): Only for the video per cluster (experiment_id=None): if an experiment has more matching frames than frame_limit_per_video, whole bouts are drawn at random over the whole recording with this seed (reproducible). Default 0.
+        window_size (int): Only for soft_counts: frames per window of the model (model.window_size). Soft counts have one row per window (row i describes the frames i .. i + window_size - 1); every row is shown at the centre frame of its window (deepof.utils.frame_aligned; time bins and ROIs then refer to these frames). None (default): the window size stored with the soft counts, else the difference of each table to its video length.
 
     """
     assert min_confidence <= 1 and min_confidence >= 0, "\"min_confidence\" needs to be within a range from 0 to 1"
@@ -4092,16 +4094,21 @@ def export_annotated_video(
             cluster_names = behaviors
         #unify tab_dict name
         tab_dict=soft_counts
- 
+        # one row per window of the model: shown at the centre frame of its window (until 2026-11-22 at its first frame,
+        # i.e. half a window too early)
+        windows = deepof.export_video.soft_count_windows(coordinates, soft_counts, window_size)
+
     else:
         first_key=list(supervised_annotations.keys())[0]
         if cluster_names is None or len(cluster_names) != len(behaviors):
             cluster_names = behaviors
         tab_dict=supervised_annotations
+        windows = None
 
-    #preprocess time bins            
+    #preprocess time bins (soft counts: over the frames of the videos, as the rows are shown frame-aligned)
     bin_info_time = _preprocess_time_bins(
-        coordinates, bin_size, bin_index, precomputed_bins, start_marker=start_marker, tab_dict_for_binning=tab_dict, samples_max=np.inf,
+        coordinates, bin_size, bin_index, precomputed_bins, start_marker=start_marker,
+        tab_dict_for_binning=None if windows else tab_dict, samples_max=np.inf,
         align_lengths=False,  # every video keeps its full selected range (no cut to the shortest experiment)
         )
     
@@ -4117,6 +4124,9 @@ def export_annotated_video(
         if soft_counts is not None:
             all_cluster_names = ["Cluster_"+ str(k) for k in range(soft_counts[first_key].shape[1])]
             cur_tab=pd.DataFrame(cur_tab,columns=all_cluster_names)
+            if windows.get(experiment_id, 1) > 1:  # one row per frame, every row at the centre of its window
+                cur_tab = deepof.utils.frame_aligned(
+                    cur_tab, deepof.export_video.video_frames(coordinates, experiment_id), windows[experiment_id])
 
         # Set default behavior if no behaviors were given
         if behaviors is None and supervised_annotations is not None:
@@ -4193,6 +4203,7 @@ def export_annotated_video(
             video_export_config=video_export_config,
             roi_mode=roi_mode,
             random_state=random_state,
+            window_sizes=windows,
         )
 
         return None

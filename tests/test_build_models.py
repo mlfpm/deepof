@@ -1886,10 +1886,30 @@ def test_regression_teacher_angle_view(tmp_path):
     assert targets.shape == (12, 2 * K) and views == [("angles", 2 * K)]
     assert np.isclose(targets.pow(2).sum(1).mean().item(), 1.0, atol=0.1)
 
-    # regression_target_frames: every view from the centre frames (edges: no longer the whole stored window)
+    # Default regression_target_frames=None uses window_len (not the whole stored window) for edges/nodes PCA too
     teacher = deepof.clustering.teacher_model
     whole = teacher.extract_pca_edges_view(ds, n_components=2, batch_size=6)
     assert not np.allclose(whole.numpy(), teacher.extract_pca_edges_view(ds, n_components=2, batch_size=6, window_len=4).numpy())
+    default_edges_cfg = deepof.clustering.model_utils_new.TurtleTeacherCfg(
+        include_nodes_view=False, include_edges_view=True, pca_edges_dim=2, include_angles_view=False)
+    explicit_edges_cfg = deepof.clustering.model_utils_new.TurtleTeacherCfg(
+        include_nodes_view=False, include_edges_view=True, pca_edges_dim=2, include_angles_view=False,
+        regression_target_frames=window_len)
+    assert np.allclose(teacher.build_regression_targets(default_edges_cfg, ds, window_len)[0].numpy(),
+                       teacher.build_regression_targets(explicit_edges_cfg, ds, window_len)[0].numpy(), atol=1e-6)
+    # fit_nodes_pca excludes trailing social_nodes when meta_info["social_nodes"] > 0
+    X_soc = rng.normal(size=(12, T, 12)).astype(np.float32)  # channel-major: 3 channels x (2 own + 2 social nodes)
+    X_soc2 = X_soc.copy()
+    X_soc2[:, :, [2, 3, 6, 7, 10, 11]] = rng.normal(size=(12, T, 6)).astype(np.float32)  # perturb only the 2 social nodes
+    a_soc = rng.normal(size=(12, T, 4)).astype(np.float32)
+    ds_soc1 = deepof.clustering.dataset.BatchDictDataset({"v": (X_soc, a_soc, np.empty((0,)))}, str(tmp_path), "soc1_", h5_chunk_len=4)
+    ds_soc2 = deepof.clustering.dataset.BatchDictDataset({"v": (X_soc2, a_soc, np.empty((0,)))}, str(tmp_path), "soc2_", h5_chunk_len=4)
+    nodes_cfg = deepof.clustering.model_utils_new.TurtleTeacherCfg(
+        include_nodes_view=True, pca_nodes_dim=2, include_edges_view=False, include_angles_view=False,
+        include_social_view=False)
+    t1, _ = teacher.build_regression_targets(nodes_cfg, ds_soc1, window_len, meta_info={"social_nodes": 2})
+    t2, _ = teacher.build_regression_targets(nodes_cfg, ds_soc2, window_len, meta_info={"social_nodes": 2})
+    assert np.allclose(t1.numpy(), t2.numpy(), atol=1e-6)
     centred = deepof.clustering.model_utils_new.TurtleTeacherCfg(
         include_nodes_view=False, include_edges_view=True, pca_edges_dim=2, include_angles_view=True,
         regression_target_frames=4)

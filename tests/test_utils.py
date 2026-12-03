@@ -1551,3 +1551,19 @@ def test_filter_columns_animal_prefix():
                                                               ("mouse1_Nose", "mouse1_Tail_base")]
     # single animal without id (""): every name belongs to it
     assert deepof.utils.filter_columns([("Nose", "x"), "Nose"], "") == [("Nose", "x"), "Nose"]
+
+
+def test_frame_aligned():
+    """Rows of windows go to the centre frame of their window; frames without a window centred on them are NaN."""
+    table = np.arange(12, dtype=float).reshape(6, 2)  # 6 windows of 5 frames = a video of 10 frames
+    out = deepof.utils.frame_aligned(table, 10, 5)
+    assert out.shape == (10, 2)
+    assert np.isnan(out[:2]).all() and np.isnan(out[8:]).all()
+    assert np.array_equal(out[2:8], table)  # window i (frames i .. i + 4) at frame i + 2
+    frame = pd.DataFrame(table, columns=["a", "b"])
+    cut = deepof.utils.frame_aligned(frame, 12, 5)  # a table that ends before the video: NaN after it
+    assert list(cut.columns) == ["a", "b"] and len(cut) == 12 and cut.iloc[8:].isna().all().all()
+    assert np.array_equal(cut.iloc[2:8].to_numpy(), table)
+    assert deepof.utils.frame_aligned(frame, 6, 1) is frame  # one row per frame: unchanged
+    with pytest.raises(ValueError):
+        deepof.utils.frame_aligned(table, 7, 5)  # more windows than the video holds

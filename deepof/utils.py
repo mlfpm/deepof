@@ -4141,6 +4141,41 @@ def rolling_speed(
     return speeds#.fillna(0.0)
 
 
+def frame_aligned(table: Union[np.ndarray, pd.DataFrame], n_frames: int, window_size: int):
+    """One row per window -> one row per frame, for everything that shows rows at video frames (video export).
+
+    Embeddings and soft counts (embedding_per_video, soft count extraction) have one row per window of the model: row i
+    describes the frames i .. i + window_size - 1. Here row i moves to the centre frame of its window,
+    i + window_size // 2 (the convention of the evaluations, e.g. labels against frame-wise annotations), so that it
+    is shown with the frames it describes. Frames without a window centred on them (the first window_size // 2, the
+    last ones, and those after a table cut at samples_max) get NaN rows, i.e. no cluster. Until 2026-11-22 the videos
+    showed row i at frame i: every cluster snippet started half a model window (e.g. 12 frames at 25 fps) before the
+    behaviour it is labelled with.
+
+    Args:
+        table (np.ndarray or pd.DataFrame): one row per window.
+        n_frames (int): number of frames of the video.
+        window_size (int): frames per window of the model (model.window_size). 1: the table already has one row per
+            frame (e.g. supervised annotations) and is returned unchanged.
+
+    Returns:
+        A table of the same type with n_frames rows (DataFrame: same columns, index 0 .. n_frames - 1).
+    """
+    window_size = int(window_size)
+    if window_size <= 1:
+        return table
+    offset, rows = window_size // 2, len(table)
+    if offset + rows > n_frames:
+        raise ValueError(f"A table of {rows} windows of {window_size} frames does not fit into a video of {n_frames} "
+                         f"frames (window centres {offset} .. {offset + rows - 1}): wrong window_size?")
+    values = np.asarray(table, dtype=float)
+    out = np.full((int(n_frames),) + values.shape[1:], np.nan)
+    out[offset:offset + rows] = values
+    if isinstance(table, pd.DataFrame):
+        return pd.DataFrame(out, columns=table.columns)
+    return out
+
+
 def get_behavior_mask_and_confidence(
     tab: Union[pd.DataFrame],
     behaviors: List[str],  
