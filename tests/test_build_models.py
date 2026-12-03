@@ -2775,3 +2775,78 @@ def test_in_memory_loader(tmp_path):
     assert other_seed != first
     blocks = epochs(ds.make_loader(batch_size=8, shuffle=True, in_memory=False, seed=0, pin_memory=False))
     assert sorted(map(sorted, blocks[0])) == sorted(map(sorted, blocks[1]))  # HDF5: the same blocks every epoch
+
+
+def test_vamp2_softclt_lejepa_losses_and_bottleneck(tmp_path):
+    """VAMP-2, Target-guided SoftCLT, and LeJEPA+SIGReg: finite losses/gradients, collapse penalty, and 1-epoch
+    end-to-end training with shared bottleneck (loss_space='bottleneck') and lagged windows (temporal_lag_frames)."""
+    from deepof.clustering.losses import lejepa_loss_pt, sigreg_loss_pt, softclt_loss_pt, vamp2_loss_pt
+
+    torch.manual_seed(0)
+    z1 = torch.randn(32, 8, requires_grad=True)
+    z2 = (z1.detach() + 0.1 * torch.randn(32, 8)).requires_grad_(True)
+    z3 = (z1.detach() + 0.2 * torch.randn(32, 8)).requires_grad_(True)
+    pred = (z3.detach() + 0.1 * torch.randn(32, 8)).requires_grad_(True)
+    targets = torch.randn(32, 12)
+
+    lv, v_score, _, _ = vamp2_loss_pt(z1, z3, eps=1e-2)
+    assert 0.0 <= lv.item() <= 1.0 and v_score.item() > 0.5
+    lv.backward()
+    assert z1.grad is not None and torch.isfinite(z1.grad).all()
+
+    ls, _, _, _ = softclt_loss_pt(z1.detach().requires_grad_(True), z2, z3, targets=targets, shift_targets=targets)
+    assert torch.isfinite(ls) and ls.item() > 0.0
+    ls.backward()
+
+    ll, _, sig, _ = lejepa_loss_pt(z1.detach().requires_grad_(True), z2, z3, pred_shift=pred)
+    assert torch.isfinite(ll) and torch.isfinite(sig)
+    assert sigreg_loss_pt(torch.zeros(32, 8)).item() > 5.0 * sigreg_loss_pt(torch.randn(32, 8)).item()
+    ll.backward()
+
+    # End-to-end 1-epoch training on synthetic 4-node graph with shared bottleneck + temporal_lag_frames
+    rng = np.random.default_rng(1)
+    T, N_nodes, E = 12, 4, 3
+    adj = np.zeros((N_nodes, N_nodes), dtype=np.float32)
+    for u, v in ((0, 1), (1, 2), (2, 3)):
+        adj[u, v] = adj[v, u] = 1.0
+    mk = lambda n: (rng.normal(size=(n, T, N_nodes * 3)).astype(np.float32),
+                    rng.normal(size=(n, T, E)).astype(np.float32),
+                    rng.uniform(0, np.pi, size=(n, T, 2)).astype(np.float32))
+    train_d = {"v0": mk(20), "v1": mk(20)}
+    val_d = {"v2": mk(12)}
+    bps = ["Nose", "Center", "Spine_1", "Tail_base"]
+    meta = {
+        "node_columns": [(bp, c) for c in ("x", "y", "speed") for bp in bps],
+        "edge_columns": [("Nose", "Center"), ("Center", "Spine_1"), ("Spine_1", "Tail_base")],
+        "angle_columns": ["a0", "a1"],
+        "frame_rate": 30.0,
+        "window_step": 1,
+        "node_channels": 3,
+    }
+    common = dict(
+        preprocessed_object=(train_d, val_d), adjacency_matrix=adj, meta_info=meta,
+        model_name="Contrastive", encoder_type="TCN", latent_dim=8, epochs=1, batch_size=8,
+        tcn_conv_filters=8, tcn_kernel_size=2, tcn_conv_stacks=1, tcn_conv_dilations=(1, 2),
+        contrastive_window=6, aug_min_shift=1, aug_max_shift=1, aug_p_shift=0.5,
+        aug_p_rot=0.0, aug_p_interp=0.0, aug_p_noise=0.0, aug_p_node_drop=0.0,
+        predictive_weight=0.0, use_ddp=False, save_weights=False, random_seed=0,
+    )
+    h5_dir = str(tmp_path / "h5")
+    for loss_fn in ("vamp2", "softclt", "lejepa"):
+        m, _, _, logs = deepof.clustering.training.train_deepof_model(
+            **common, output_path=str(tmp_path / f"bn_{loss_fn}"), h5_dataset_folder=h5_dir,
+            use_turtle_teacher=True, teacher_mode="regression", regression_bottleneck_dim=8,
+            include_nodes_view=False, include_edges_view=True, pca_edges_dim=2, include_angles_view=True,
+            loss_space="bottleneck", contrastive_loss_function=loss_fn, contrastive_weight=0.25,
+            temporal_lag_frames=2,
+        )
+        assert np.isfinite(logs["train"]["total_loss"][-1]) and np.isfinite(logs["val"]["total_loss"][-1])
+        assert m.view_projection is not None and "bottleneck" in m.view_projection
+    # Pure SSL (no teacher, loss_space='projection')
+    for loss_fn in ("vamp2", "lejepa"):
+        _, _, _, logs = deepof.clustering.training.train_deepof_model(
+            **common, output_path=str(tmp_path / f"pure_{loss_fn}"), h5_dataset_folder=h5_dir,
+            use_turtle_teacher=False, loss_space="projection",
+            contrastive_loss_function=loss_fn, contrastive_weight=1.0, temporal_lag_frames=2,
+        )
+        assert np.isfinite(logs["train"]["total_loss"][-1]) and np.isfinite(logs["val"]["total_loss"][-1])

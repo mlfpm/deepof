@@ -488,6 +488,30 @@ def predictive_nce(pred: torch.Tensor, z1: torch.Tensor, z2: torch.Tensor, z3: t
     return loss, acc
 
 
+def _fetch_later_windows(
+    idx: torch.Tensor,
+    later_map: np.ndarray,
+    memory_X: Optional[np.ndarray],
+    x_path: Optional[str],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fetches windows temporal_lag_frames later in the same video for a batch of sample indices.
+    Returns (x_later on device, valid bool mask on device, safe_later_idx long on device)."""
+    idx_np = idx.detach().cpu().numpy().astype(np.int64, copy=False)
+    later_np = later_map[idx_np]
+    valid_np = later_np >= 0
+    safe_np = np.where(valid_np, later_np, idx_np)
+    if memory_X is not None:
+        x_np = memory_X[safe_np]
+    else:
+        import h5py
+        uniq, inv = np.unique(safe_np, return_inverse=True)
+        with h5py.File(x_path, "r") as f:
+            x_np = f["X"][uniq][inv]
+    x_later = torch.from_numpy(np.asarray(x_np, dtype=np.float32)).to(device, non_blocking=True)
+    return x_later, torch.from_numpy(valid_np).to(device), torch.from_numpy(safe_np).to(device)
+
+
 def step_contrastive_distill(
     model: nn.Module,  # ContrastivePT or DataParallel(ContrastivePT)
     batch: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],  # (x, a, idx)
@@ -535,35 +559,48 @@ def step_contrastive_distill(
         **_tracking_noise_kwargs(contrastive_cfg),
     )
 
-    # Only the NCE loss uses the time-shifted third view; skip its augmentation and encoder pass otherwise
+    # Time-shifted third view: used by nce, vamp2, softclt, lejepa (either in-window shift or later_sample lag)
+    loss_fn = base.loss_function
     shift_view_mode = getattr(contrastive_cfg, "shift_view_mode", "schedule")
-    use_shift_view = base.loss_function == "nce" and shift_view_mode != "off"
+    later_map = getattr(ctx, "later_map", None)
+    use_later_view = later_map is not None
+    use_shift_view = (loss_fn in ("nce", "vamp2", "softclt", "lejepa")) and (shift_view_mode != "off" or use_later_view)
     x_aug_shift, a_aug_shift, shift_third = None, None, None
-    neg_aug = shift_view_mode == "neg_aug"
+    valid_shift, later_idx_t = None, None
+    neg_aug = (loss_fn == "nce") and (shift_view_mode == "neg_aug") and (not use_later_view)
     is_shift = None  # "neg_aug": per sample, True = time-shifted window, False = negative augmentation
     if use_shift_view:
-        # "neg_aug": part of the samples get a negative augmentation of the same (unshifted) window instead of a
-        # time-shifted one; it gets the same regular augmentations as the positives, so their artefacts cannot tell it
-        # apart
-        x_third = x_full
-        if neg_aug:
-            is_shift = torch.rand(x_full.shape[0], device=device) < float(contrastive_cfg.neg_aug_shift_fraction)
-            if not is_shift.all():
-                x_third = x_full.clone()
-                x_third[~is_shift] = _negative_augmentation(
-                    x_full[~is_shift], window_len, ctx.animal_nodes,
-                    types=tuple(contrastive_cfg.neg_aug_types),
-                    offset=tuple(contrastive_cfg.neg_aug_offset),
-                    rotation=tuple(contrastive_cfg.neg_aug_rotation),
-                    block_len=tuple(contrastive_cfg.neg_aug_block_len),
-                    edge_index=edge_index,
-                    plot=False,
-                )
+        if use_later_view:
+            x_third, valid_shift, later_idx_t = _fetch_later_windows(
+                idx, later_map, getattr(ctx, "memory_X", None), getattr(ctx, "x_path", None), device
+            )
+            a_third = a_full
+            s_min, s_max, s_p = contrastive_cfg.aug_min_shift, contrastive_cfg.aug_max_shift, contrastive_cfg.aug_p_shift
+        else:
+            # "neg_aug": part of the samples get a negative augmentation of the same (unshifted) window instead of a
+            # time-shifted one; it gets the same regular augmentations as the positives, so their artefacts cannot tell it
+            # apart
+            x_third = x_full
+            a_third = a_full
+            if neg_aug:
+                is_shift = torch.rand(x_full.shape[0], device=device) < float(contrastive_cfg.neg_aug_shift_fraction)
+                if not is_shift.all():
+                    x_third = x_full.clone()
+                    x_third[~is_shift] = _negative_augmentation(
+                        x_full[~is_shift], window_len, ctx.animal_nodes,
+                        types=tuple(contrastive_cfg.neg_aug_types),
+                        offset=tuple(contrastive_cfg.neg_aug_offset),
+                        rotation=tuple(contrastive_cfg.neg_aug_rotation),
+                        block_len=tuple(contrastive_cfg.neg_aug_block_len),
+                        edge_index=edge_index,
+                        plot=False,
+                    )
+            s_min, s_max, s_p = neg_min_shift, neg_max_shift, (is_shift.float() if neg_aug else 1.0)
         x_aug_shift, a_aug_shift, shift_third = _make_augmented_view(
-            x_third, a_full, edge_index, window_len, rot_precomp, return_shift=True,
-            min_shift = neg_min_shift,
-            max_shift = neg_max_shift,
-            p_shift = is_shift.float() if neg_aug else 1.0,  # per sample: shifted or not
+            x_third, a_third, edge_index, window_len, rot_precomp, return_shift=True,
+            min_shift = s_min,
+            max_shift = s_max,
+            p_shift = s_p,  # per sample: shifted or not
             noise_sigma = contrastive_cfg.aug_noise_sigma,  
             p_noise = contrastive_cfg.aug_p_noise,           
             max_interp = contrastive_cfg.aug_max_interp,
@@ -576,7 +613,7 @@ def step_contrastive_distill(
             node_drop_max = contrastive_cfg.aug_node_drop_max,
             p_node_drop = contrastive_cfg.aug_p_node_drop,
             p_mask_drop = contrastive_cfg.aug_p_mask_drop,
-        n_social = int(getattr(base, "social_nodes", 0)),
+            n_social = int(getattr(base, "social_nodes", 0)),
             **_tracking_noise_kwargs(contrastive_cfg),
         )
 
@@ -584,46 +621,82 @@ def step_contrastive_distill(
     x_aug1, x_aug2 = torch.chunk(x_aug_twice, chunks=2, dim=0)  
     a_aug1, a_aug2 = torch.chunk(a_aug_twice, chunks=2, dim=0)  
 
-    # The regression teacher and the prototype loss in backbone space (training only) also need the backbone output
+    # The regression teacher, prototype loss in backbone space, and loss_space="bottleneck" need the backbone output
     regression_targets = getattr(ctx, "regression_targets", None)
     prototypes = getattr(ctx, "prototypes", None)
     proto_backbone = prototypes is not None and contrastive_cfg.proto_space == "backbone"
-    predictive_head = getattr(ctx, "predictive_head", None) if use_shift_view else None
-    backbone1, backbone2 = None, None
-    if regression_targets is not None or proto_backbone or predictive_head is not None:
+    predictive_head = getattr(ctx, "predictive_head", None) if (use_shift_view and loss_fn == "nce") else None
+    loss_space = str(getattr(contrastive_cfg, "loss_space", "projection")).lower()
+    reg_head_mod = unwrap_dp(ctx.regression_head) if getattr(ctx, "regression_head", None) is not None else None
+    use_bottleneck_loss = (
+        loss_space == "bottleneck"
+        and reg_head_mod is not None
+        and hasattr(reg_head_mod, "encode")
+    )
+    need_view2 = (loss_fn != "vamp2") or (not use_shift_view) or proto_backbone
+    backbone1, backbone2, backbone3 = None, None, None
+    if regression_targets is not None or proto_backbone or predictive_head is not None or use_bottleneck_loss:
         z_view1, backbone1 = model(x_aug1, a_aug1, return_backbone=True)
     else:
         z_view1 = model(x_aug1, a_aug1)
-    if proto_backbone:
-        z_view2, backbone2 = model(x_aug2, a_aug2, return_backbone=True)
+    if need_view2:
+        if proto_backbone or use_bottleneck_loss:
+            z_view2, backbone2 = model(x_aug2, a_aug2, return_backbone=True)
+        else:
+            z_view2 = model(x_aug2, a_aug2)
     else:
-        z_view2 = model(x_aug2, a_aug2)
+        z_view2 = z_view1
     if use_shift_view and neg_aug and not bool(is_shift.all()):
         # A batch of only unrealistic windows: with its own batch statistics, the batch as a whole could be told apart
         # from the positives without looking at single windows (and it would shift the running statistics used at
         # inference), so it is normalized with the running statistics of the real windows instead. Only real
         # time-shifted windows (neg_aug_shift_fraction=1.0): batch statistics as in "schedule"
         with _batchnorm_eval(model):
+            if use_bottleneck_loss:
+                z_view3, backbone3 = model(x_aug_shift, a_aug_shift, return_backbone=True)
+            else:
+                z_view3 = model(x_aug_shift, a_aug_shift)
+    elif use_shift_view:
+        if use_bottleneck_loss:
+            z_view3, backbone3 = model(x_aug_shift, a_aug_shift, return_backbone=True)
+        else:
             z_view3 = model(x_aug_shift, a_aug_shift)
     else:
-        z_view3 = model(x_aug_shift, a_aug_shift) if use_shift_view else None
+        z_view3 = None
 
     labels = getattr(ctx, "labels", None) 
     seperability=torch.tensor(0)
     if labels is not None:
         seperability=label_separation_score(z_view1,labels)
 
-    # Normalize row-wise
-    if base.loss_function != "vicreg":
+    # Optional shared bottleneck code: both the regression head and the SSL loss operate directly on z_bn
+    z1_bn = reg_head_mod.encode(backbone1.float()) if use_bottleneck_loss else None
+    if use_bottleneck_loss:
+        z2_bn = reg_head_mod.encode(backbone2.float()) if backbone2 is not None else z1_bn
+        z3_bn = reg_head_mod.encode(backbone3.float()) if backbone3 is not None else None
+        loss_z1, loss_z2, loss_z3 = z1_bn, z2_bn, z3_bn
+    else:
+        loss_z1, loss_z2, loss_z3 = z_view1, z_view2, z_view3
+
+    # Normalize row-wise for cosine/spherical losses (keep unnormalized Euclidean space for vicreg / vamp2 / lejepa)
+    unnormalized_loss = loss_fn in ("vicreg", "vamp2", "lejepa")
+    if not unnormalized_loss:
         z_view1 = torch.nn.functional.normalize(z_view1, dim=1)
         z_view2 = torch.nn.functional.normalize(z_view2, dim=1)
         if z_view3 is not None:
             z_view3 = torch.nn.functional.normalize(z_view3, dim=1)
+        if use_bottleneck_loss:
+            loss_z1 = torch.nn.functional.normalize(loss_z1, dim=1)
+            loss_z2 = torch.nn.functional.normalize(loss_z2, dim=1)
+            if loss_z3 is not None:
+                loss_z3 = torch.nn.functional.normalize(loss_z3, dim=1)
+        else:
+            loss_z1, loss_z2, loss_z3 = z_view1, z_view2, z_view3
 
     # Diagnostics of the third view (cosine): to its anchor, and between the third views of different windows. The
     # latter clearly above neg_similarity = the third views are collected in one region (e.g. "looks artificial")
     v3_sim, v3v3_sim = None, None
-    if z_view3 is not None and base.loss_function != "vicreg":
+    if z_view3 is not None and not unnormalized_loss:
         with torch.no_grad():
             z3 = z_view3.float()
             v3_sim = (z_view1.float() * z3).sum(dim=1).mean()
@@ -636,6 +709,7 @@ def step_contrastive_distill(
     #weighting_level=-ctx.epoch*1.5/ctx.num_epochs+0.75 #weighting_step/ctx.num_epochs
 
 
+    shift1 = torch.chunk(shift_twice, chunks=2, dim=0)[0]
     shift_weights = None
     if neg_aug and z_view3 is not None:
         # Mixed hard negatives: time-shifted windows with a decaying weight, negative augmentations with a constant one
@@ -649,18 +723,37 @@ def step_contrastive_distill(
     elif shift_view_mode == "soft_positive":
         # Soft positive, weight decays with the frame distance between the anchor (view 1) and the shifted view
         weighting_level = -1.0
-        dt = (shift_third - torch.chunk(shift_twice, chunks=2, dim=0)[0]).abs().float()
+        dt = (shift_third - shift1).abs().float()
         shift_weights = 2.0 * torch.sigmoid(-float(contrastive_cfg.soft_temporal_tau) * dt)
     else:
         weighting_level = _shift_schedule_weight(ctx.epoch, ctx.num_epochs)
 
-    # Base contrastive loss
+    # Extra inputs for SoftCLT (target similarity) and LeJEPA (temporal prediction in z space)
+    softclt_targets, softclt_shift_targets, softclt_shift_dt = None, None, None
+    if loss_fn == "softclt":
+        if regression_targets is not None:
+            softclt_targets = regression_targets[idx.to(device).long()]
+            if use_shift_view:
+                softclt_shift_targets = (
+                    regression_targets[later_idx_t] if (use_later_view and later_idx_t is not None) else softclt_targets
+                )
+        if use_shift_view and not use_later_view and shift_third is not None:
+            softclt_shift_dt = (shift_third - shift1).abs().float()
+
+    lejepa_pred, eff_valid_shift = None, valid_shift
+    if loss_fn == "lejepa" and use_shift_view and getattr(ctx, "lejepa_predictor", None) is not None:
+        lag_f = float(getattr(contrastive_cfg, "temporal_lag_frames", 0))
+        offset_f = (lag_f + (shift_third - shift1).float()) if use_later_view else (shift_third - shift1).float()
+        eff_valid_shift = valid_shift if valid_shift is not None else (offset_f != 0)
+        lejepa_pred = ctx.lejepa_predictor(loss_z1.float(), offset_f / float(window_len))
+
+    # Base contrastive / SSL loss
     temperature = _temperature_at(contrastive_cfg, base.temperature, ctx.epoch, ctx.num_epochs,
                                   train=getattr(ctx, "train", True))
     loss, l_term1, l_term2, l_term3 = select_contrastive_loss_pt(
-        z_view1, z_view2, z_view3,
+        loss_z1, loss_z2, loss_z3,
         similarity=base.similarity_function,
-        loss_fn=base.loss_function,
+        loss_fn=loss_fn,
         temperature=temperature,
         tau=base.tau,
         beta=base.beta,
@@ -674,6 +767,20 @@ def step_contrastive_distill(
         sim_threshold=ctx.contrastive_cfg.sim_threshold, #0.95,
         weighting_level=weighting_level,
         shift_weights=shift_weights,
+        valid_shift=eff_valid_shift,
+        vamp2_eps=float(getattr(contrastive_cfg, "vamp2_eps", 1e-2)),
+        softclt_targets=softclt_targets,
+        softclt_shift_targets=softclt_shift_targets,
+        softclt_topk=int(getattr(contrastive_cfg, "softclt_topk", 5)),
+        softclt_inst_alpha=float(getattr(contrastive_cfg, "softclt_inst_alpha", 0.5)),
+        softclt_temp_weight=float(getattr(contrastive_cfg, "softclt_temp_weight", 0.5)),
+        softclt_shift_dt=softclt_shift_dt,
+        soft_temporal_tau=float(getattr(contrastive_cfg, "soft_temporal_tau", 0.1)),
+        lejepa_pred=lejepa_pred,
+        lejepa_lambda=float(getattr(contrastive_cfg, "lejepa_lambda", 0.05)),
+        lejepa_slices=int(getattr(contrastive_cfg, "lejepa_slices", 256)),
+        lejepa_knots=int(getattr(contrastive_cfg, "lejepa_knots", 17)),
+        lejepa_t_max=float(getattr(contrastive_cfg, "lejepa_t_max", 3.0)),
     )
     loss = float(getattr(contrastive_cfg, "contrastive_weight", 1.0)) * loss
 
@@ -731,7 +838,8 @@ def step_contrastive_distill(
         if getattr(ctx, "regression_missing", False):  # NaN targets: shifted views without a later window, left out
             valid = ~torch.isnan(target)
             target = torch.nan_to_num(target)  # (NaN in the difference would give NaN gradients despite the mask)
-        err = (ctx.regression_head(backbone1.float()) - target).pow(2)
+        pred_views = reg_head_mod.out(z1_bn) if (use_bottleneck_loss and z1_bn is not None) else ctx.regression_head(backbone1.float())
+        err = (pred_views - target).pow(2)
         if valid is not None:
             err = torch.where(valid, err, torch.zeros_like(err))
         weighted, weight_sum = 0.0, 0.0
@@ -1148,6 +1256,17 @@ def train_deepof_model(
     vicreg_lambda_cov: Optional[float] = None,
     vicreg_gamma: Optional[float] = None,
     vicreg_eps: Optional[float] = None,
+    # Shared bottleneck / lagged-window SSL (vamp2 / softclt / lejepa), see ContrastiveCfg
+    loss_space: Optional[str] = None,
+    temporal_lag_frames: Optional[int] = None,
+    vamp2_eps: Optional[float] = None,
+    softclt_topk: Optional[int] = None,
+    softclt_inst_alpha: Optional[float] = None,
+    softclt_temp_weight: Optional[float] = None,
+    lejepa_lambda: Optional[float] = None,
+    lejepa_slices: Optional[int] = None,
+    lejepa_knots: Optional[int] = None,
+    lejepa_t_max: Optional[float] = None,
     # Contrastive augmentations
     contrastive_window: Optional[int] = None,
     aug_min_shift: Optional[int] = None,
@@ -1425,6 +1544,17 @@ def train_deepof_model(
         vicreg_lambda_cov = vicreg_lambda_cov,
         vicreg_gamma = vicreg_gamma,
         vicreg_eps = vicreg_eps,
+        # Shared bottleneck / lagged-window SSL
+        loss_space = _lower(loss_space),
+        temporal_lag_frames = temporal_lag_frames,
+        vamp2_eps = vamp2_eps,
+        softclt_topk = softclt_topk,
+        softclt_inst_alpha = softclt_inst_alpha,
+        softclt_temp_weight = softclt_temp_weight,
+        lejepa_lambda = lejepa_lambda,
+        lejepa_slices = lejepa_slices,
+        lejepa_knots = lejepa_knots,
+        lejepa_t_max = lejepa_t_max,
     )
 
     # Verify inputs on the resolved configs
@@ -2358,9 +2488,41 @@ def fit_contrastive(
         if is_ddp:  # pragma: no cover (DDP, not run in CI)
             predictive_head = DDP(predictive_head, device_ids=[local_rank], output_device=local_rank,
                                   broadcast_buffers=False)
+    lejepa_predictor = None
+    if (contrastive_cfg.contrastive_loss_function == "lejepa"
+            and contrastive_cfg.contrastive_weight > 0
+            and (contrastive_cfg.shift_view_mode != "off" or contrastive_cfg.temporal_lag_frames > 0)):
+        if contrastive_cfg.loss_space == "bottleneck" and teacher_cfg.regression_bottleneck_dim:
+            z_dim = int(teacher_cfg.regression_bottleneck_dim)
+        else:
+            z_dim = int(common_cfg.latent_dim)
+        lejepa_predictor = PredictiveHead(z_dim, z_dim).to(device)
+        if is_ddp:  # pragma: no cover (DDP, not run in CI)
+            lejepa_predictor = DDP(lejepa_predictor, device_ids=[local_rank], output_device=local_rank,
+                                   broadcast_buffers=False)
+
+    # Lagged-window lookup tables (temporal_lag_frames > 0: fetch window lag frames later via later_sample)
+    def _later_lookup(loader):
+        if loader is None or int(getattr(contrastive_cfg, "temporal_lag_frames", 0) or 0) <= 0:
+            return None, None, None
+        ds_wrap = loader.dataset
+        ds_base = getattr(ds_wrap, "base_dataset", ds_wrap)
+        step = int((meta_info or {}).get("window_step", 1) or 1)
+        offset = max(1, round(int(contrastive_cfg.temporal_lag_frames) / step))
+        later_map = ds_base.later_sample(offset, step)
+        mem = getattr(ds_wrap, "memory", None)
+        mem_X = mem["X"] if isinstance(mem, dict) and "X" in mem else None
+        return later_map, mem_X, getattr(ds_base, "X_path", None)
+
+    train_later_map, train_mem_X, train_x_path = _later_lookup(train_loader)
+    val_later_map, val_mem_X, val_x_path = _later_lookup(val_loader)
+    if train_later_map is not None:
+        valid_frac = 100.0 * float(np.mean(train_later_map >= 0))
+        print(f"Lagged view ({contrastive_cfg.temporal_lag_frames} frames ahead): {valid_frac:.1f}% of training windows have a pair")
+
     optimizer = build_optimizer_generic(
         model, nn.ModuleList([h for h in (regression_head if regression_head is not None else distill_head,
-                                          predictive_head) if h is not None]),
+                                          predictive_head, lejepa_predictor) if h is not None]),
         base_lr=common_cfg.learning_rate, weight_decay=1e-4,
     )
     scaler = GradScaler(enabled=(device.type == "cuda" and common_cfg.use_amp))
@@ -2389,7 +2551,8 @@ def fit_contrastive(
 
     # Resume an interrupted training (continue_training="resume")
     last_path = last_ckpt_path(model_name, common_cfg)
-    heads = {"distill_head": distill_head, "regression_head": regression_head, "predictive_head": predictive_head}
+    heads = {"distill_head": distill_head, "regression_head": regression_head, "predictive_head": predictive_head,
+             "lejepa_predictor": lejepa_predictor}
     start_epoch = 0
     if resume_state is not None:
         log_summary = resume_state.get("log_summary") or log_summary
@@ -2429,6 +2592,10 @@ def fit_contrastive(
             social_weights=regression_extras.get("social_weights"),
             predictive_head=predictive_head,
             predictive_weight=contrastive_cfg.predictive_weight,
+            lejepa_predictor=lejepa_predictor,
+            later_map=train_later_map,
+            memory_X=train_mem_X,
+            x_path=train_x_path,
             lambda_regression=teacher_cfg.lambda_regression,
             edge_index=edge_index_global,
             edge_index_local=edge_index_local,
@@ -2450,6 +2617,7 @@ def fit_contrastive(
             model=model, dataloader=val_loader, step_fn=step_contrastive_distill,
             device=device, epoch=epoch, num_epochs=common_cfg.epochs,
             ctx=SimpleNamespace(apply_distill=False,edge_index=edge_index_global,edge_index_local=edge_index_local,contrastive_cfg=contrastive_cfg, rot_precomp=rot_precomp, window_len=window_len, animal_nodes=animal_nodes,
+                                lejepa_predictor=lejepa_predictor, later_map=val_later_map, memory_X=val_mem_X, x_path=val_x_path,
                                 # regression teacher on the validation windows (targets with the training fits)
                                 regression_targets=regression_extras.get("val_targets"),
                                 regression_missing=regression_extras.get("val_missing", False),

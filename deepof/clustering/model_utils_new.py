@@ -374,6 +374,23 @@ class ContrastiveCfg:
     vicreg_gamma: float = 1.0
     vicreg_eps: float = 1e-4
 
+    # Shared bottleneck / lagged-window SSL options (2026-12-04: vamp2, softclt, lejepa)
+    # loss_space: "projection" (ContrastivePT projection head, default) or "bottleneck" (the code of
+    # BottleneckRegressionHead, requiring regression_bottleneck_dim > 0 so the SSL loss and regression teacher shape
+    # the exact same embedding space)
+    loss_space: str = "projection"
+    # Lag in frames for the time-shifted third view fetched via BatchDictDataset.later_sample (0: in-window shift as
+    # before; > 0: window temporal_lag_frames later in the same video, e.g. 15 or 30 frames for non-overlapping VAMP-2)
+    temporal_lag_frames: int = 0
+    vamp2_eps: float = 1e-2
+    softclt_topk: int = 5
+    softclt_inst_alpha: float = 0.5
+    softclt_temp_weight: float = 0.5
+    lejepa_lambda: float = 0.05
+    lejepa_slices: int = 256
+    lejepa_knots: int = 17
+    lejepa_t_max: float = 3.0
+
 
 
 #################
@@ -719,7 +736,14 @@ def check_model_inputs(
         one_of("contrastive_similarity_function", str(c.contrastive_similarity_function).lower(),
                ["cosine", "dot", "euclidean", "edit"])
         one_of("contrastive_loss_function", str(c.contrastive_loss_function).lower(),
-               ["nce", "fc", "dcl", "hard_dcl", "vicreg"])
+               ["nce", "fc", "dcl", "hard_dcl", "vicreg", "vamp2", "softclt", "lejepa"])
+        one_of("loss_space", str(getattr(c, "loss_space", "projection")).lower(), ["projection", "bottleneck"])
+        check(is_int(getattr(c, "temporal_lag_frames", 0), 0), "\"temporal_lag_frames\" needs to be an integer >= 0")
+        if str(getattr(c, "loss_space", "projection")).lower() == "bottleneck":
+            has_bn = (teacher_cfg is not None and teacher_cfg.use_turtle_teacher
+                      and teacher_cfg.teacher_mode == "regression"
+                      and is_int(teacher_cfg.regression_bottleneck_dim, 1))
+            check(has_bn, "\"loss_space\"=\"bottleneck\" needs the regression teacher with regression_bottleneck_dim > 0")
         check(is_number(c.temperature, 0, strict_min=True), "\"temperature\" needs to be greater than 0")
         check(c.temperature_end is None or is_number(c.temperature_end, 0, strict_min=True),
               "\"temperature_end\" needs to be None or greater than 0")

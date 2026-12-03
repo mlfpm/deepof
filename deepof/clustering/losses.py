@@ -35,7 +35,7 @@ table_dict = NewType("deepof_table_dict", Any)
 def select_contrastive_loss_pt(
     history: torch.Tensor,
     future: torch.Tensor,
-    shift: Optional[torch.Tensor],  # time-shifted view, only used by nce
+    shift: Optional[torch.Tensor],  # time-shifted view, used by nce / vamp2 / softclt / lejepa
     similarity: str,
     loss_fn: str = "nce",
     temperature: float = 0.1,
@@ -51,6 +51,20 @@ def select_contrastive_loss_pt(
     sim_threshold: float = 0.9,
     weighting_level: float = 0.0,
     shift_weights: Optional[torch.Tensor] = None,
+    valid_shift: Optional[torch.Tensor] = None,
+    vamp2_eps: float = 1e-2,
+    softclt_targets: Optional[torch.Tensor] = None,
+    softclt_shift_targets: Optional[torch.Tensor] = None,
+    softclt_topk: int = 5,
+    softclt_inst_alpha: float = 0.5,
+    softclt_temp_weight: float = 0.5,
+    softclt_shift_dt: Optional[torch.Tensor] = None,
+    soft_temporal_tau: float = 0.1,
+    lejepa_pred: Optional[torch.Tensor] = None,
+    lejepa_lambda: float = 0.05,
+    lejepa_slices: int = 256,
+    lejepa_knots: int = 17,
+    lejepa_t_max: float = 3.0,
 ) -> Tuple[torch.Tensor, Any, Any, Any]:
     """Returns (loss, term1, term2, term3); vicreg: (invariance, variance, covariance), others: (pos, neg, debug or None)."""
     sim_fn = _SIMILARITIES[similarity]
@@ -75,8 +89,36 @@ def select_contrastive_loss_pt(
             gamma=vicreg_gamma,
             eps=vicreg_eps,
         )
+    elif loss_fn == "vamp2":
+        return vamp2_loss_pt(history, shift if shift is not None else future, valid=valid_shift, eps=vamp2_eps)
+    elif loss_fn == "softclt":
+        return softclt_loss_pt(
+            history, future, shift,
+            targets=softclt_targets,
+            shift_targets=softclt_shift_targets,
+            valid_shift=valid_shift,
+            temperature=temperature,
+            topk=softclt_topk,
+            inst_alpha=softclt_inst_alpha,
+            temp_weight=softclt_temp_weight,
+            shift_dt=softclt_shift_dt,
+            temporal_tau=soft_temporal_tau,
+        )
+    elif loss_fn == "lejepa":
+        return lejepa_loss_pt(
+            history, future, shift,
+            pred_shift=lejepa_pred,
+            valid_shift=valid_shift,
+            lambd=lejepa_lambda,
+            num_slices=lejepa_slices,
+            num_knots=lejepa_knots,
+            t_max=lejepa_t_max,
+        )
     else: # pragma: no cover
-        raise ValueError(f"Unknown loss_fn: {loss_fn}, try \"vicreg\", \"nce\", \"dcl\", \"fc\" or \"hard_dcl\"")
+        raise ValueError(
+            f"Unknown loss_fn: {loss_fn}, try \"vicreg\", \"nce\", \"dcl\", \"fc\", \"hard_dcl\", "
+            f"\"vamp2\", \"softclt\" or \"lejepa\""
+        )
     
 
 def _cosine_similarity_pt(x: torch.Tensor, y: torch.Tensor, create_matrix: bool = True) -> torch.Tensor:
@@ -171,6 +213,217 @@ def vicreg_loss_pt(
 
     total = lambda_inv * inv_loss + lambda_var * var_loss + lambda_cov * cov_loss
     return total, inv_loss, var_loss, cov_loss
+
+
+def vamp2_loss_pt(
+    z0: torch.Tensor,
+    z_tau: torch.Tensor,
+    valid: Optional[torch.Tensor] = None,
+    eps: float = 1e-2,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, float]]:
+    """
+    VAMP-2 kinetic slow-mode loss (VAMPNet / DeepTICA): maximizes the squared Frobenius norm of the whitened
+    time-lagged cross-covariance matrix K = C_00^{-1/2} C_01 C_11^{-1/2}, normalized by embedding dimension D so the
+    loss 1 - ||K||_F^2 / D lies in [0, 1] regardless of D (matching lambda_regression's [0, 1] scale).
+    Always computed in float32 for numerical stability of eigh.
+    """
+    with torch.amp.autocast(device_type=z0.device.type, enabled=False):
+        x, y = z0.float(), z_tau.float()
+        if valid is not None:
+            mask = valid.bool()
+            if int(mask.sum().item()) < 4:
+                zero = (x.sum() + y.sum()) * 0.0
+                return zero, zero.detach(), zero.detach(), {"vamp2_norm": 0.0, "n_valid": int(mask.sum().item())}
+            x, y = x[mask], y[mask]
+        n, d = x.shape
+        if n < 4:
+            zero = (x.sum() + y.sum()) * 0.0
+            return zero, zero.detach(), zero.detach(), {"vamp2_norm": 0.0, "n_valid": int(n)}
+        x = x - x.mean(dim=0, keepdim=True)
+        y = y - y.mean(dim=0, keepdim=True)
+        eye = torch.eye(d, device=x.device, dtype=torch.float32) * float(eps)
+        c00 = (x.T @ x) / float(n) + eye
+        c11 = (y.T @ y) / float(n) + eye
+        c01 = (x.T @ y) / float(n)
+        c00 = 0.5 * (c00 + c00.T)
+        c11 = 0.5 * (c11 + c11.T)
+        evals0, evecs0 = torch.linalg.eigh(c00)
+        evals1, evecs1 = torch.linalg.eigh(c11)
+        inv_sqrt0 = (evecs0 * evals0.clamp_min(float(eps)).rsqrt().unsqueeze(0)) @ evecs0.T
+        inv_sqrt1 = (evecs1 * evals1.clamp_min(float(eps)).rsqrt().unsqueeze(0)) @ evecs1.T
+        koopman = inv_sqrt0 @ c01 @ inv_sqrt1
+        vamp2_norm = (koopman * koopman).sum() / float(d)
+        loss = (1.0 - vamp2_norm).clamp_min(0.0)
+        diag_corr = (F.normalize(x, dim=1) * F.normalize(y, dim=1)).sum(dim=1).mean().detach()
+        debug = {
+            "vamp2_norm": float(vamp2_norm.detach().item()),
+            "min_eig": float(min(evals0.min().item(), evals1.min().item())),
+            "n_valid": int(n),
+        }
+        return loss, vamp2_norm.detach(), diag_corr, debug
+
+
+def softclt_loss_pt(
+    z1: torch.Tensor,
+    z2: torch.Tensor,
+    z3: Optional[torch.Tensor] = None,
+    targets: Optional[torch.Tensor] = None,
+    shift_targets: Optional[torch.Tensor] = None,
+    valid_shift: Optional[torch.Tensor] = None,
+    temperature: float = 0.2,
+    topk: int = 5,
+    inst_alpha: float = 0.5,
+    temp_weight: float = 0.5,
+    shift_dt: Optional[torch.Tensor] = None,
+    temporal_tau: float = 0.1,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, float]]:
+    """
+    Target-guided Soft Contrastive Learning (SoftCLT, Lee et al. ICLR 2024):
+      - Instance-wise: uses sparse top-k target-space neighbors in the batch as soft positives (weighted by a local
+        self-tuning RBF kernel, scaled by inst_alpha), turning cross-video behavioral twins into soft positives without
+        blurring distant behaviors. Falls back to diagonal-only InfoNCE when targets are None.
+      - Temporal: when z3 is provided, adds a soft positive between z1 and z3 gated by target similarity (so behavior
+        boundaries across the lag do not blur clusters) and time proximity.
+    Normalized by log(B) so the loss starts near ~1.0, matching lambda_regression and VAMP-2.
+    """
+    with torch.amp.autocast(device_type=z1.device.type, enabled=False):
+        u1 = F.normalize(z1.float(), dim=1)
+        u2 = F.normalize(z2.float(), dim=1)
+        n = u1.shape[0]
+        device = u1.device
+        temp = float(temperature)
+        scale = math.log(max(n, 2))
+
+        weights = torch.eye(n, device=device, dtype=torch.float32)
+        mean_neighbor_w = 0.0
+        if targets is not None and inst_alpha > 0.0 and n > 2:
+            t = torch.nan_to_num(targets.float(), nan=0.0)
+            d2 = torch.cdist(t, t, p=2.0).pow(2)
+            d2.fill_diagonal_(float("inf"))
+            k = max(1, min(int(topk), n - 1))
+            top_d2, top_idx = torch.topk(d2, k=k, dim=1, largest=False)
+            sigma2 = top_d2[:, -1:].clamp_min(1e-6)  # local self-tuning bandwidth = k-th neighbor squared distance
+            w_k = float(inst_alpha) * torch.exp(-0.5 * top_d2 / sigma2)
+            weights.scatter_(1, top_idx, w_k)
+            mean_neighbor_w = float(w_k.mean().item())
+        q = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-12)
+
+        sim12 = u1 @ u2.T
+        loss_12 = -(q * F.log_softmax(sim12 / temp, dim=1)).sum(dim=1).mean()
+        loss_21 = -(q * F.log_softmax(sim12.T / temp, dim=1)).sum(dim=1).mean()
+        inst_loss = 0.5 * (loss_12 + loss_21) / scale
+
+        temp_loss = torch.zeros((), device=device, dtype=torch.float32)
+        mean_temp_gate = 0.0
+        if z3 is not None and temp_weight > 0.0:
+            u3 = F.normalize(z3.float(), dim=1)
+            mask = torch.ones(n, dtype=torch.bool, device=device) if valid_shift is None else valid_shift.bool()
+            if mask.any():
+                gate = torch.ones(n, device=device, dtype=torch.float32)
+                if shift_dt is not None:
+                    gate = gate * (2.0 * torch.sigmoid(-float(temporal_tau) * shift_dt.float().abs()))
+                if targets is not None and shift_targets is not None:
+                    t0 = torch.nan_to_num(targets.float(), nan=0.0)
+                    t1 = torch.nan_to_num(shift_targets.float(), nan=0.0)
+                    # Local scale: median distance to random batch neighbors
+                    d_shift2 = (t0 - t1).pow(2).sum(dim=1)
+                    ref2 = (t0 - t0.roll(1, dims=0)).pow(2).sum(dim=1).median().clamp_min(1e-6)
+                    gate = gate * torch.exp(-d_shift2 / (0.5 * ref2))
+                sim13 = (u1 @ u3.T) / temp
+                log_p13 = F.log_softmax(sim13, dim=1).diag()
+                g = gate[mask]
+                mean_temp_gate = float(g.mean().item())
+                temp_loss = -(g * log_p13[mask]).sum() / g.sum().clamp_min(1e-6) / scale
+
+        total = inst_loss + float(temp_weight) * temp_loss
+        diag_mask = torch.eye(n, dtype=torch.bool, device=device)
+        mean_pos = sim12[diag_mask].mean().detach()
+        mean_neg = sim12[~diag_mask].mean().detach() if n > 1 else torch.zeros((), device=device)
+        debug = {
+            "softclt_inst_loss": float(inst_loss.detach().item()),
+            "softclt_temp_loss": float(temp_loss.detach().item()),
+            "softclt_neighbor_w": mean_neighbor_w,
+            "softclt_temp_gate": mean_temp_gate,
+        }
+        return total, mean_pos, mean_neg, debug
+
+
+def sigreg_loss_pt(
+    z: torch.Tensor,
+    num_slices: int = 256,
+    num_knots: int = 17,
+    t_max: float = 3.0,
+) -> torch.Tensor:
+    """
+    Sketched Isotropic Gaussian Regularization (SIGReg, LeJEPA / Balestriero & LeCun): projects batch embeddings
+    (N, D) onto num_slices random unit vectors and evaluates the Epps-Pulley characteristic-function distance to
+    N(0, I_D), multiplied by N so the null value is O(1) independent of batch size and collapse is strongly penalized.
+    """
+    with torch.amp.autocast(device_type=z.device.type, enabled=False):
+        zf = z.float()
+        n, d = zf.shape
+        device = zf.device
+        t = torch.linspace(0.0, float(t_max), int(num_knots), device=device, dtype=torch.float32)
+        dt = float(t_max) / max(int(num_knots) - 1, 1)
+        phi = torch.exp(-0.5 * t.pow(2))
+        weights = torch.full((int(num_knots),), 2.0 * dt, device=device, dtype=torch.float32) * phi
+        weights[0] = dt * phi[0]
+        weights[-1] = dt * phi[-1]
+
+        v = torch.randn(int(num_slices), d, device=device, dtype=torch.float32)
+        v = F.normalize(v, dim=1)
+        proj = zf @ v.T  # (N, M)
+        angles = proj.unsqueeze(-1) * t  # (N, M, K)
+        re_f = torch.cos(angles).mean(dim=0)
+        im_f = torch.sin(angles).mean(dim=0)
+        diff = (re_f - phi.unsqueeze(0)).pow(2) + im_f.pow(2)
+        return float(n) * (diff * weights).sum(dim=-1).mean()
+
+
+def lejepa_loss_pt(
+    z1: torch.Tensor,
+    z2: torch.Tensor,
+    z3: Optional[torch.Tensor] = None,
+    pred_shift: Optional[torch.Tensor] = None,
+    valid_shift: Optional[torch.Tensor] = None,
+    lambd: float = 0.05,
+    num_slices: int = 256,
+    num_knots: int = 17,
+    t_max: float = 3.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, float]]:
+    """
+    LeJEPA temporal loss: combines augmentation-invariance MSE (z1 <-> z2) and optional latent-space temporal
+    prediction MSE (pred(z1, offset) -> z3, with NO hard-negative repulsion against z1/z2) with SIGReg isotropic
+    Gaussian regularization on the embeddings.
+    """
+    with torch.amp.autocast(device_type=z1.device.type, enabled=False):
+        u1, u2 = z1.float(), z2.float()
+        inv_loss = F.mse_loss(u1, u2)
+        pred_loss = torch.zeros((), device=u1.device, dtype=torch.float32)
+        has_pred = z3 is not None and pred_shift is not None
+        if has_pred:
+            u3, p3 = z3.float(), pred_shift.float()
+            mask = torch.ones(len(u1), dtype=torch.bool, device=u1.device) if valid_shift is None else valid_shift.bool()
+            if mask.any():
+                pred_loss = (p3[mask] - u3[mask]).pow(2).mean()
+            else:
+                has_pred = False
+        sim_loss = 0.5 * (inv_loss + pred_loss) if has_pred else inv_loss
+        sig1 = sigreg_loss_pt(u1, num_slices=num_slices, num_knots=num_knots, t_max=t_max)
+        sig2 = sigreg_loss_pt(u2, num_slices=num_slices, num_knots=num_knots, t_max=t_max)
+        if z3 is not None and (valid_shift is None or int(valid_shift.bool().sum().item()) >= 4):
+            u3_valid = z3.float() if valid_shift is None else z3.float()[valid_shift.bool()]
+            sigreg = (sig1 + sig2 + sigreg_loss_pt(u3_valid, num_slices=num_slices, num_knots=num_knots, t_max=t_max)) / 3.0
+        else:
+            sigreg = 0.5 * (sig1 + sig2)
+        lam = float(lambd)
+        total = (1.0 - lam) * sim_loss + lam * sigreg
+        debug = {
+            "lejepa_inv": float(inv_loss.detach().item()),
+            "lejepa_pred": float(pred_loss.detach().item()),
+            "lejepa_sigreg": float(sigreg.detach().item()),
+        }
+        return total, sim_loss.detach(), sigreg.detach(), debug
 
 
 def nce_loss_pt_old2(
