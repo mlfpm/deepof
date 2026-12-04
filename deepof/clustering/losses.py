@@ -247,17 +247,18 @@ def vamp2_loss_pt(
         c01 = (x.T @ y) / float(n)
         c00 = 0.5 * (c00 + c00.T)
         c11 = 0.5 * (c11 + c11.T)
-        evals0, evecs0 = torch.linalg.eigh(c00)
-        evals1, evecs1 = torch.linalg.eigh(c11)
-        inv_sqrt0 = (evecs0 * evals0.clamp_min(float(eps)).rsqrt().unsqueeze(0)) @ evecs0.T
-        inv_sqrt1 = (evecs1 * evals1.clamp_min(float(eps)).rsqrt().unsqueeze(0)) @ evecs1.T
-        koopman = inv_sqrt0 @ c01 @ inv_sqrt1
+        # Cholesky whitening: ||L0^{-1} C01 L1^{-T}||_F^2 == ||C00^{-1/2} C01 C11^{-1/2}||_F^2,
+        # exact and immune to NaN gradients from degenerate eigenvalues in eigh backward.
+        l0 = torch.linalg.cholesky(c00)
+        l1 = torch.linalg.cholesky(c11)
+        left = torch.linalg.solve_triangular(l0, c01, upper=False)
+        koopman = torch.linalg.solve_triangular(l1, left.T, upper=False).T
         vamp2_norm = (koopman * koopman).sum() / float(d)
         loss = (1.0 - vamp2_norm).clamp_min(0.0)
         diag_corr = (F.normalize(x, dim=1) * F.normalize(y, dim=1)).sum(dim=1).mean().detach()
         debug = {
             "vamp2_norm": float(vamp2_norm.detach().item()),
-            "min_eig": float(min(evals0.min().item(), evals1.min().item())),
+            "min_diag_l": float(min(l0.diagonal().min().item(), l1.diagonal().min().item())),
             "n_valid": int(n),
         }
         return loss, vamp2_norm.detach(), diag_corr, debug
