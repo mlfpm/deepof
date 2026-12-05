@@ -2501,14 +2501,19 @@ def fit_contrastive(
             lejepa_predictor = DDP(lejepa_predictor, device_ids=[local_rank], output_device=local_rank,
                                    broadcast_buffers=False)
 
-    # Lagged-window lookup tables (temporal_lag_frames > 0: fetch window lag frames later via later_sample)
+    # Lagged-window lookup tables (temporal_lag_frames > 0: fetch window lag frames later via later_sample).
+    # When adjacent stored windows are > 2x the requested lag apart (e.g. London step ~120 frames vs 8-frame lag),
+    # fall back to the within-window shifted view instead of jumping seconds away.
     def _later_lookup(loader):
         if loader is None or int(getattr(contrastive_cfg, "temporal_lag_frames", 0) or 0) <= 0:
             return None, None, None
         ds_wrap = loader.dataset
         ds_base = getattr(ds_wrap, "base_dataset", ds_wrap)
         step = int((meta_info or {}).get("window_step", 1) or 1)
-        offset = max(1, round(int(contrastive_cfg.temporal_lag_frames) / step))
+        lag = int(contrastive_cfg.temporal_lag_frames)
+        if step > 2 * lag:
+            return None, None, None
+        offset = max(1, round(lag / step))
         later_map = ds_base.later_sample(offset, step)
         mem = getattr(ds_wrap, "memory", None)
         mem_X = mem["X"] if isinstance(mem, dict) and "X" in mem else None
@@ -2519,6 +2524,9 @@ def fit_contrastive(
     if train_later_map is not None:
         valid_frac = 100.0 * float(np.mean(train_later_map >= 0))
         print(f"Lagged view ({contrastive_cfg.temporal_lag_frames} frames ahead): {valid_frac:.1f}% of training windows have a pair")
+    elif int(getattr(contrastive_cfg, "temporal_lag_frames", 0) or 0) > 0:
+        _step = int((meta_info or {}).get("window_step", 1) or 1)
+        print(f"Lagged view ({contrastive_cfg.temporal_lag_frames} frames ahead): window_step={_step} > 2*lag, using within-window shift instead")
 
     optimizer = build_optimizer_generic(
         model, nn.ModuleList([h for h in (regression_head if regression_head is not None else distill_head,
