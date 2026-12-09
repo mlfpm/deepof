@@ -203,6 +203,7 @@ class TurtleTeacherCfg:
     include_edges_view: bool = False
     include_nodes_view: bool = True
     include_angles_view: bool = False
+    include_occlusion_view: bool = False  # per-body-part missingness fraction in window (needs include_imputation_mask=True)
     pca_nodes_dim: int = 32
     pca_edges_dim: int = 32
     pca_angles_dim: int = 32
@@ -360,6 +361,12 @@ class ContrastiveCfg:
     # Probability per view to zero the imputation mask (fourth node channel, get_graph_dataset(include_imputation_mask=
     # True)), so that the embedding cannot rely on the mask alone; no effect without a mask
     aug_p_mask_drop: float = 0.3
+    # Imputation-mask input handling (on datasets built with include_imputation_mask=True, 4th node channel):
+    # use_imputation_mask_input=False strips channel 3 before the encoder (keeps standard 3-channel encoder input while
+    # still allowing include_occlusion_view=True on the teacher). zero_mask_imputed=True zeroes (x, y, speed) of imputed
+    # body parts and any incident edge where either endpoint is imputed (turning (0, 0, 0, 1) into a clean [MASK] token).
+    use_imputation_mask_input: bool = True
+    zero_mask_imputed: bool = False
 
     # fc loss
     elimination_topk: float = 0.1
@@ -884,10 +891,15 @@ def check_model_inputs(
                   f"\"regression_clean_smooth\" needs to be 0 (off) or an odd integer >= 5 (frames), got {smooth!r}")
             check(is_number(teacher_cfg.regression_clean_clip, 0) and teacher_cfg.regression_clean_clip < 0.5,
                   "\"regression_clean_clip\" needs to be a quantile between 0 (off) and 0.5")
+            check(isinstance(teacher_cfg.include_occlusion_view, bool), "\"include_occlusion_view\" needs to be a bool")
+            if teacher_cfg.include_occlusion_view:
+                check(meta_info is not None and int(meta_info.get("node_channels", 3)) >= 4,
+                      "\"include_occlusion_view\" needs the imputation mask in the preprocessed data: "
+                      "get_graph_dataset(..., include_imputation_mask=True)")
             weights = teacher_cfg.regression_view_weights
             if weights is not None:
                 included = [f"nodes_{p}" for p in parts if teacher_cfg.include_nodes_view] + [
-                    v for v in ("edges", "angles", "kinematics") if getattr(teacher_cfg, f"include_{v}_view")]
+                    v for v in ("edges", "angles", "kinematics", "occlusion") if getattr(teacher_cfg, f"include_{v}_view")]
                 if teacher_cfg.include_social_view and (meta_info or {}).get("social_nodes"):
                     included.append("social")
                 if isinstance(shifts, (tuple, list)):
@@ -904,6 +916,16 @@ def check_model_inputs(
             if contrastive_cfg is not None and is_int(teacher_cfg.angle_segments, 1):
                 check(teacher_cfg.angle_segments <= contrastive_cfg.contrastive_window,
                       "\"angle_segments\" can not exceed \"contrastive_window\"")
+
+    if contrastive_cfg is not None and model_name == "contrastive":
+        check(isinstance(contrastive_cfg.use_imputation_mask_input, bool),
+              "\"use_imputation_mask_input\" needs to be a bool")
+        check(isinstance(contrastive_cfg.zero_mask_imputed, bool),
+              "\"zero_mask_imputed\" needs to be a bool")
+        if contrastive_cfg.zero_mask_imputed:
+            check(meta_info is not None and int(meta_info.get("node_channels", 3)) >= 4,
+                  "\"zero_mask_imputed\" needs the imputation mask in the preprocessed data: "
+                  "get_graph_dataset(..., include_imputation_mask=True)")
 
     if errors:
         raise ValueError("Invalid model inputs:\n  - " + "\n  - ".join(errors))
@@ -1533,6 +1555,8 @@ def _materialize_encoder(model, x_shape, a_shape, device):
     x[:, 0, 0, 0] = 1.0
     a[:, 0, 0, 0] = 1.0
 
+    if hasattr(model, "_apply_imputation_mask"):
+        x, a = model._apply_imputation_mask(x, a)
     # sufficient to build encoder.spatial_gnn_block params (the encoder does not see social context nodes)
     _ = model.encoder(x[:, :, :N - int(getattr(model, "social_nodes", 0))], a)
 
@@ -1651,6 +1675,9 @@ def load_model_from_ckpt(path: str, device=None, strict: bool = False, print_inf
             social_dim=int(spec.get("social_dim", 32)),
             slow_dim=int(spec.get("slow_dim", 0)),  # checkpoints before the slow pathway: none
             slow_stride=int(spec.get("slow_stride", 8)),
+            use_imputation_mask_input=bool(spec.get("use_imputation_mask_input", True)),
+            zero_mask_imputed=bool(spec.get("zero_mask_imputed", False)),
+            mask_edge_index=spec.get("mask_edge_index"),
         )
 
     elif model_name == "vade":

@@ -2127,11 +2127,17 @@ class ContrastivePT(nn.Module):
         social_dim: int = 32,
         slow_dim: int = 0,
         slow_stride: int = 8,
+        use_imputation_mask_input: bool = True,
+        zero_mask_imputed: bool = False,
+        mask_edge_index: Any = None,
     ):
         super().__init__()
 
         T, N, F_in = input_shape
         Te, E, Fe = edge_feature_shape
+        self.use_imputation_mask_input = bool(use_imputation_mask_input)
+        self.zero_mask_imputed = bool(zero_mask_imputed)
+        F_enc = 3 if (not self.use_imputation_mask_input and F_in >= 4) else F_in
         self.social_nodes, self.social_partners, self.social_dim = int(social_nodes), int(social_partners), int(social_dim)
         self.slow_dim, self.slow_stride = int(slow_dim), int(slow_stride)
         if self.slow_dim < 0 or self.slow_stride < 1:
@@ -2169,7 +2175,7 @@ class ContrastivePT(nn.Module):
 
         if encoder_type.lower() == "recurrent":
             self.encoder = RecurrentEncoderPT(
-                input_shape=(self.window_size, N, F_in),
+                input_shape=(self.window_size, N, F_enc),
                 edge_feature_shape=(self.window_size, E, Fe),
                 adjacency_matrix=adjacency_matrix,
                 latent_dim=latent_dim,
@@ -2179,7 +2185,7 @@ class ContrastivePT(nn.Module):
             )
         elif encoder_type.lower() == "tcn":
             self.encoder = TCNEncoderPT(
-                input_shape=(self.window_size, N, F_in),
+                input_shape=(self.window_size, N, F_enc),
                 edge_feature_shape=(self.window_size, E, Fe),
                 adjacency_matrix=adjacency_matrix,
                 latent_dim=latent_dim,
@@ -2194,7 +2200,7 @@ class ContrastivePT(nn.Module):
             )
         elif encoder_type.lower() == "transformer":
             self.encoder = TFMEncoderPT(
-                input_shape=(self.window_size, N, F_in),
+                input_shape=(self.window_size, N, F_enc),
                 edge_feature_shape=(self.window_size, E, Fe),
                 adjacency_matrix=adjacency_matrix,
                 latent_dim=latent_dim,
@@ -2209,7 +2215,7 @@ class ContrastivePT(nn.Module):
             # Without normalization layers (legacy_tcn with use_batch_norm=False): a LayerNorm would scale the near-zero
             # inputs of a partner far away up to unit size, so that its movements there would shape the embedding
             self.social_tcn = TCN1DPT(
-                in_channels=per_partner * F_in, conv_filters=tcn_conv_filters, kernel_size=tcn_kernel_size,
+                in_channels=per_partner * F_enc, conv_filters=tcn_conv_filters, kernel_size=tcn_kernel_size,
                 conv_stacks=tcn_conv_stacks, conv_dilations=tuple(tcn_conv_dilations), return_sequences=False,
                 use_batch_norm=False, legacy_tcn=True,
             )
@@ -2222,7 +2228,7 @@ class ContrastivePT(nn.Module):
             # frame), averaged over bins of slow_stride frames, a small TCN over the bins and the mean over them, so
             # it describes the whole body at a coarse time scale and hardly changes when the window moves by a frame
             self.slow_tcn = TCN1DPT(
-                in_channels=N * F_in, conv_filters=tcn_conv_filters, kernel_size=2, conv_stacks=1,
+                in_channels=N * F_enc, conv_filters=tcn_conv_filters, kernel_size=2, conv_stacks=1,
                 conv_dilations=(1, 2), return_sequences=True, use_batch_norm=False, legacy_tcn=legacy_tcn,
             )
             self.slow_out = nn.Linear(tcn_conv_filters, self.slow_dim)
@@ -2233,8 +2239,38 @@ class ContrastivePT(nn.Module):
             self.head = _encoder_head(self.encoder.head[0].in_features + extra, latent_dim)
             self.encoder.head = nn.Identity()
 
+        # Edge-to-node endpoint map for zero_mask_imputed (zeroes edges incident to an imputed body part)
+        edge_idx_tensor = None
+        if self.zero_mask_imputed:
+            if mask_edge_index is not None:
+                edge_idx_tensor = torch.as_tensor(mask_edge_index, dtype=torch.long)
+            elif adjacency_matrix is not None:
+                adj = np.asarray(adjacency_matrix)
+                pairs = np.argwhere(np.triu(adj, k=1) > 0)
+                if len(pairs) == E:
+                    edge_idx_tensor = torch.as_tensor(pairs, dtype=torch.long)
+        self.register_buffer("_mask_edge_index", edge_idx_tensor, persistent=False)
+
         # Debug cache
         self._last_debug: Dict[str, Any] = {}
+
+    def _apply_imputation_mask(self, x: torch.Tensor, a: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Optional zero-masking of imputed nodes/edges and/or stripping of the 4th imputation-mask channel."""
+        if x.shape[-1] < 4:
+            return x, a
+        if self.zero_mask_imputed:
+            n_self = x.shape[2] - self.social_nodes
+            m = x[:, :, :n_self, 3:4] > 0.5
+            x_self = torch.cat([x[:, :, :n_self, :3].masked_fill(m, 0.0), x[:, :, :n_self, 3:]], dim=-1)
+            x = torch.cat([x_self, x[:, :, n_self:]], dim=2) if self.social_nodes else x_self
+            if self._mask_edge_index is not None and self._mask_edge_index.numel() > 0:
+                u = self._mask_edge_index[:, 0]
+                v = self._mask_edge_index[:, 1]
+                e_mask = (m[:, :, u, 0] | m[:, :, v, 0]).unsqueeze(-1)
+                a = a.masked_fill(e_mask, 0.0)
+        if not self.use_imputation_mask_input:
+            x = x[..., :3]
+        return x, a
 
     def split_nodes(self, x: torch.Tensor) -> Tuple[torch.Tensor, Any]:
         """(body parts of the animal, social context nodes or None) of node features (B, T, N, F)."""
@@ -2249,6 +2285,7 @@ class ContrastivePT(nn.Module):
           x: (B, T_half, N, F), a: (B, T_half, E, Fe) -> (B, D)
         With return_backbone, returns (projection, backbone output) (used by the regression teacher).
         """
+        x, a = self._apply_imputation_mask(x, a)
         if not self.social_nodes and not self.slow_dim:
             return self.encoder(x, a, self.cluster_mode, return_backbone=return_backbone)
         x_self, x_social = self.split_nodes(x)

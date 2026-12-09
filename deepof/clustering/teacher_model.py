@@ -1037,6 +1037,37 @@ def _with_angles(dataset: BatchDictDataset, error: str = "The angle view needs a
 
 
 @torch.no_grad()
+def extract_occlusion_view(
+    dataset: BatchDictDataset,
+    window_len: int,
+    batch_size: int = 8192,
+    n_social: int = 0,
+) -> torch.Tensor:
+    """Per-body-part fraction of imputed frames in the centre window (from the 4th node imputation-mask channel).
+
+    Returns:
+        torch.Tensor: Shape [N_samples, N_self] with values in [0, 1].
+    """
+    loader = dataset.make_loader(
+        batch_size=batch_size, shuffle=False, drop_last=False, num_workers=0, iterable_for_h5=True,
+        pin_memory=False, block_shuffle=False, permute_within_block=False, prefetch_factor=0, ddp_shard=False,
+    )
+    feats = []
+    for batch in loader:
+        x = batch[0]  # (B, T, N_total, F)
+        if x.ndim != 4 or x.shape[-1] < 4:
+            raise ValueError(
+                "The occlusion view needs the imputation mask in the preprocessed data: "
+                "get_graph_dataset(..., include_imputation_mask=True)"
+            )
+        t_full = x.shape[1]
+        start = max(0, (t_full - int(window_len)) // 2)
+        n_self = x.shape[2] - int(n_social)
+        mask = x[:, start:start + int(window_len), :n_self, 3].float()  # (B, window_len, N_self)
+        feats.append(mask.mean(dim=1).cpu())
+    return torch.cat(feats, dim=0)
+
+
 def extract_angle_segments_view(
     dataset: BatchDictDataset,
     window_len: int,
@@ -1299,6 +1330,14 @@ def build_regression_targets(
         )
         views.append(("edges", [edges] + [_transform_edges(ipca, ds, teacher_cfg.batch_size_edges, pca_frames, clean)
                                           for ds in others]))
+    if getattr(teacher_cfg, "include_occlusion_view", False):
+        print("\n--- Building the occlusion view for the regression teacher ---")
+        occ_views = [
+            extract_occlusion_view(ds, window_len=pca_frames, batch_size=teacher_cfg.batch_size_angles, n_social=n_social)
+            for ds in [train_dataset] + others
+        ]
+        # Centred and divided by one view-wide RMS (like PCA views): avoids blowing up rarely-missing body parts
+        views.append(("occlusion", occ_views))
     scaled, names = [], []  # per view: [training samples, validation samples]
     for name, view in views:
         mean = view[0].mean(dim=0)
@@ -1379,7 +1418,7 @@ def build_regression_targets(
                 weights = torch.where(near, near_weight, 1.0)
                 extras["social_weights"] = weights / weights.mean()
     if not scaled:
-        raise ValueError("The regression teacher needs at least one included view (nodes, edges, angles or kinematics)")
+        raise ValueError("The regression teacher needs at least one included view (nodes, edges, angles, kinematics or occlusion)")
     clip = float(getattr(teacher_cfg, "regression_clean_clip", 0.0) or 0.0)
     if clip > 0:  # every target column clipped to its clip / 1 - clip quantiles of the training samples
         rng = np.random.default_rng(0)

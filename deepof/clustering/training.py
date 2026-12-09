@@ -1210,6 +1210,7 @@ def train_deepof_model(
     angle_segments: Optional[int] = None,
     regression_target_frames: Optional[int] = None,  # centre frames of the regression targets (None: see TurtleTeacherCfg)
     include_kinematics_view: Optional[bool] = None,  # needs get_graph_dataset(..., include_kinematics=True)
+    include_occlusion_view: Optional[bool] = None,  # per-part missingness fraction (needs include_imputation_mask=True)
     kinematics_segments_per_second: Optional[float] = None,
     include_social_view: Optional[bool] = None,  # regression target from the social context nodes (per-animal data)
     social_target_shift: Optional[int] = None,  # frames the social target lies ahead of the window, see TurtleTeacherCfg
@@ -1305,6 +1306,8 @@ def train_deepof_model(
     aug_node_drop_max: Optional[int] = None,
     aug_p_node_drop: Optional[float] = None,
     aug_p_mask_drop: Optional[float] = None,
+    use_imputation_mask_input: Optional[bool] = None,
+    zero_mask_imputed: Optional[bool] = None,
     # Pose-tracking errors as augmentations (gaps, jitter, spikes), see ContrastiveCfg
     aug_p_gap: Optional[float] = None,
     aug_gap_min: Optional[int] = None,
@@ -1418,6 +1421,7 @@ def train_deepof_model(
         angle_segments=angle_segments,
         regression_target_frames=regression_target_frames,
         include_kinematics_view=include_kinematics_view,
+        include_occlusion_view=include_occlusion_view,
         include_social_view=include_social_view,
         social_target_shift=social_target_shift,
         social_near_weight=social_near_weight,
@@ -1529,6 +1533,8 @@ def train_deepof_model(
         aug_node_drop_max = aug_node_drop_max,
         aug_p_node_drop = aug_p_node_drop,
         aug_p_mask_drop = aug_p_mask_drop,
+        use_imputation_mask_input=use_imputation_mask_input,
+        zero_mask_imputed=zero_mask_imputed,
         aug_p_gap=aug_p_gap,
         aug_gap_min=aug_gap_min,
         aug_gap_max=aug_gap_max,
@@ -2301,6 +2307,15 @@ def fit_contrastive(
             f"Hard-negative shifts start at {min(neg_min_shift, max_room)}, within the positive shift range "
             f"(up to aug_max_shift={contrastive_cfg.aug_max_shift}); the same offset can then be a positive and a negative."
         )
+    n_nodes = train_loader.dataset.x_shape[1] - int(meta_info.get("social_nodes", 0))  # body parts
+    edge_index_global, edge_index_local, _ = _build_edge_from_metainfo(
+        meta_info=meta_info,
+        device=device,
+        n_nodes=n_nodes,
+        return_local=True,
+    )
+    mask_edge_index = edge_index_global.detach().cpu().tolist() if contrastive_cfg.zero_mask_imputed else None
+
     rebuild_spec={
         "deepof_version": DEEPOF_VERSION,
         "model_name": model_name,
@@ -2323,6 +2338,9 @@ def fit_contrastive(
         "social_dim": int(contrastive_cfg.social_dim),
         "slow_dim": int(contrastive_cfg.slow_dim),
         "slow_stride": int(contrastive_cfg.slow_stride),
+        "use_imputation_mask_input": bool(contrastive_cfg.use_imputation_mask_input),
+        "zero_mask_imputed": bool(contrastive_cfg.zero_mask_imputed),
+        "mask_edge_index": mask_edge_index,
     }
 
     # Create model
@@ -2333,6 +2351,9 @@ def fit_contrastive(
             social_dim=rebuild_spec["social_dim"],
             slow_dim=rebuild_spec["slow_dim"],
             slow_stride=rebuild_spec["slow_stride"],
+            use_imputation_mask_input=rebuild_spec["use_imputation_mask_input"],
+            zero_mask_imputed=rebuild_spec["zero_mask_imputed"],
+            mask_edge_index=rebuild_spec["mask_edge_index"],
             input_shape=train_loader.dataset.x_shape,
             edge_feature_shape=train_loader.dataset.a_shape,
             adjacency_matrix=adjacency_matrix,
@@ -2378,13 +2399,6 @@ def fit_contrastive(
         )
 
 
-    n_nodes = train_loader.dataset.x_shape[1] - int(meta_info.get("social_nodes", 0))  # body parts
-    edge_index_global, edge_index_local, _ = _build_edge_from_metainfo(
-    meta_info=meta_info,
-    device=device,
-    n_nodes=n_nodes,
-    return_local=True,
-    )
     rot_precomp = build_rotation_precomp(edge_index=edge_index_local, n_nodes=n_nodes, device=device)
 
     # Nodes per animal (_node_animals), for the negative augmentations

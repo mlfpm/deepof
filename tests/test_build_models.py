@@ -2850,3 +2850,113 @@ def test_vamp2_softclt_lejepa_losses_and_bottleneck(tmp_path):
             contrastive_loss_function=loss_fn, contrastive_weight=1.0, temporal_lag_frames=2,
         )
         assert np.isfinite(logs["train"]["total_loss"][-1]) and np.isfinite(logs["val"]["total_loss"][-1])
+
+
+def test_occlusion_view_and_zero_masking(tmp_path):
+    """Per-part occlusion regression view + zero-masking of imputed nodes/edges + checkpoint round-trip."""
+    rng = np.random.default_rng(7)
+    T, N_nodes, E = 12, 4, 3
+    adj = np.zeros((N_nodes, N_nodes), dtype=np.float32)
+    for u, v in ((0, 1), (1, 2), (2, 3)):
+        adj[u, v] = adj[v, u] = 1.0
+    bps = ["Nose", "Center", "Spine_1", "Tail_base"]
+    edge_cols = [("Nose", "Center"), ("Center", "Spine_1"), ("Spine_1", "Tail_base")]
+
+    # Direct unit test of ContrastivePT._apply_imputation_mask
+    x_t = torch.ones(2, 6, N_nodes, 4)
+    x_t[..., 3] = 0.0
+    x_t[0, 2, 0, 3] = 1.0  # Nose masked at b=0, t=2 -> edge 0 (Nose-Center) must be zeroed
+    x_t[1, 4, 2, 3] = 1.0  # Spine_1 masked at b=1, t=4 -> edges 1 & 2 must be zeroed
+    a_t = torch.ones(2, 6, E, 1) * 5.0
+    m_zm = deepof.clustering.models_new.ContrastivePT(
+        input_shape=(T, N_nodes, 4), edge_feature_shape=(T, E, 1), adjacency_matrix=adj,
+        window_len=6, latent_dim=8, encoder_type="TCN", tcn_conv_filters=8, tcn_kernel_size=2,
+        tcn_conv_stacks=1, tcn_conv_dilations=(1, 2), use_imputation_mask_input=True,
+        zero_mask_imputed=True, mask_edge_index=[[0, 1], [1, 2], [2, 3]],
+    )
+    xm, am = m_zm._apply_imputation_mask(x_t, a_t)
+    assert xm.shape[-1] == 4
+    assert torch.all(xm[0, 2, 0, :3] == 0.0) and xm[0, 2, 0, 3].item() == 1.0
+    assert torch.all(xm[0, 2, 1, :3] == 1.0)
+    assert am[0, 2, 0, 0].item() == 0.0 and am[0, 2, 1, 0].item() == 5.0
+    assert am[1, 4, 0, 0].item() == 5.0 and am[1, 4, 1, 0].item() == 0.0 and am[1, 4, 2, 0].item() == 0.0
+
+    m_drop = deepof.clustering.models_new.ContrastivePT(
+        input_shape=(T, N_nodes, 4), edge_feature_shape=(T, E, 1), adjacency_matrix=adj,
+        window_len=6, latent_dim=8, encoder_type="TCN", tcn_conv_filters=8, tcn_kernel_size=2,
+        tcn_conv_stacks=1, tcn_conv_dilations=(1, 2), use_imputation_mask_input=False,
+        zero_mask_imputed=False,
+    )
+    xd, ad = m_drop._apply_imputation_mask(x_t, a_t)
+    assert xd.shape[-1] == 3 and torch.all(xd == 1.0) and torch.all(ad == 5.0)
+
+    # End-to-end 1-epoch training + checkpoint reload for both arms on shared 4-channel data
+    def mk(n):
+        coords = rng.normal(size=(n, T, N_nodes * 3)).astype(np.float32)
+        mask = (rng.uniform(size=(n, T, N_nodes)) < 0.25).astype(np.float32)
+        return (np.concatenate([coords, mask], axis=-1),
+                rng.normal(size=(n, T, E)).astype(np.float32),
+                rng.uniform(0, np.pi, size=(n, T, 2)).astype(np.float32))
+
+    train_d, val_d = {"v0": mk(16), "v1": mk(16)}, {"v2": mk(10)}
+    meta = {
+        "node_columns": [(bp, c) for c in ("x", "y", "speed", "mask") for bp in bps],
+        "edge_columns": edge_cols,
+        "angle_columns": ["a0", "a1"],
+        "frame_rate": 30.0,
+        "window_step": 1,
+        "node_channels": 4,
+    }
+    common = dict(
+        preprocessed_object=(train_d, val_d), adjacency_matrix=adj, meta_info=meta,
+        model_name="Contrastive", encoder_type="TCN", latent_dim=8, epochs=1, batch_size=8,
+        tcn_conv_filters=8, tcn_kernel_size=2, tcn_conv_stacks=1, tcn_conv_dilations=(1, 2),
+        contrastive_window=6, aug_min_shift=1, aug_max_shift=1, aug_p_shift=0.5,
+        aug_p_rot=0.0, aug_p_interp=0.0, aug_p_noise=0.0, aug_p_node_drop=0.0,
+        predictive_weight=0.0, use_ddp=False, save_weights=True, random_seed=0,
+        use_turtle_teacher=True, teacher_mode="regression", regression_bottleneck_dim=8,
+        include_nodes_view=False, include_edges_view=True, pca_edges_dim=2, include_angles_view=True,
+        include_occlusion_view=True, regression_view_weights={"occlusion": 0.3},
+        loss_space="bottleneck", contrastive_loss_function="softclt", contrastive_weight=0.5,
+        temporal_lag_frames=2,
+    )
+    h5_dir = str(tmp_path / "h5_occ")
+    arms = [
+        ("occ_only", dict(use_imputation_mask_input=False, zero_mask_imputed=False, aug_p_mask_drop=0.0)),
+        ("occ_zeromask", dict(use_imputation_mask_input=True, zero_mask_imputed=True, aug_p_mask_drop=0.0)),
+    ]
+    for name, kw in arms:
+        out_dir = tmp_path / name
+        m, _, _, logs = deepof.clustering.training.train_deepof_model(
+            **common, output_path=str(out_dir), h5_dataset_folder=h5_dir, **kw,
+        )
+        assert np.isfinite(logs["train"]["total_loss"][-1]) and np.isfinite(logs["val"]["total_loss"][-1])
+        assert any(name_v == "occlusion" and (end_v - start_v) == N_nodes
+                   for name_v, start_v, end_v in m.view_projection["layout"])
+        ckpt = out_dir / "models" / "contrastive" / "run_0" / "last_model.pth"
+        loaded, _, spec, _ = deepof.clustering.model_utils_new.load_model_from_ckpt(str(ckpt), device="cpu", print_info=False)
+        assert loaded.use_imputation_mask_input == kw["use_imputation_mask_input"]
+        assert loaded.zero_mask_imputed == kw["zero_mask_imputed"]
+        assert bool(spec["zero_mask_imputed"]) == kw["zero_mask_imputed"]
+        m.cpu().eval()
+        loaded.eval()
+        with torch.no_grad():
+            assert torch.allclose(m(x_t, a_t), loaded(x_t, a_t), atol=1e-5)
+
+    # Validation refuses occlusion view / zero_mask_imputed on 3-channel data
+    meta3 = {**meta, "node_channels": 3}
+    with pytest.raises(ValueError, match="include_occlusion_view"):
+        deepof.clustering.model_utils_new.check_model_inputs(
+            preprocessed_object=(train_d, val_d), adjacency_matrix=adj, meta_info=meta3,
+            common_cfg=deepof.clustering.model_utils_new.CommonFitCfg(model_name="Contrastive"),
+            teacher_cfg=deepof.clustering.model_utils_new.TurtleTeacherCfg(
+                use_turtle_teacher=True, teacher_mode="regression", include_occlusion_view=True),
+            contrastive_cfg=deepof.clustering.model_utils_new.ContrastiveCfg(),
+        )
+    with pytest.raises(ValueError, match="zero_mask_imputed"):
+        deepof.clustering.model_utils_new.check_model_inputs(
+            preprocessed_object=(train_d, val_d), adjacency_matrix=adj, meta_info=meta3,
+            common_cfg=deepof.clustering.model_utils_new.CommonFitCfg(model_name="Contrastive"),
+            teacher_cfg=deepof.clustering.model_utils_new.TurtleTeacherCfg(use_turtle_teacher=False),
+            contrastive_cfg=deepof.clustering.model_utils_new.ContrastiveCfg(zero_mask_imputed=True),
+        )
