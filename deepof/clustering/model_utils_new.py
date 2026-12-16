@@ -1000,17 +1000,17 @@ def embedding_per_video(
     global_scaler: Any = None,
     softcounts_extraction_method = None,
     embedding_gates: str = "Center",
-    states_per_gate: Union[int, list] = [16,4,4],
+    states_per_gate: Union[int, list] = 30,
     quality_threshold: float = 0.75,
     frac_bps_below: float = 0.5,
     samples_max: Optional[int] = None,
-    M_gates: int = 3,
+    M_gates: int = 1,
     n_micro: int = 200,
     lagtime: int = 3,
-    temporal_smooth_win: int = 3,
-    decode_method: str = "lookup",
-    decode_sticky: float = 0.4,
-    decode_emit_tau: float = 1.0,
+    temporal_smooth_win: int = 5,
+    decode_method: str = "viterbi_macro",
+    decode_sticky: float = 0.15,
+    decode_emit_tau: float = 0.25,
     cluster_mode: bool = False,
     split_factor: float = 3.0,
     embedding_path: Optional[str] = None,
@@ -1071,9 +1071,15 @@ def embedding_per_video(
     # The contrastive model only consists out of an encoder and hence needs additional soft_counts extraction
     contrastive = isinstance(model, deepof.clustering.models_new.ContrastivePT)
     if contrastive and softcounts_extraction_method is None:
-        softcounts_extraction_method = "bace"
+        softcounts_extraction_method = "modularity"
     if embedding_space is None:
-        embedding_space = "views" if contrastive and getattr(model, "social_nodes", 0) else "backbone"
+        _proj = getattr(model, "view_projection", None) if contrastive else None
+        if contrastive and (_proj or {}).get("bottleneck"):
+            embedding_space = "bottleneck"
+        elif contrastive and getattr(model, "social_nodes", 0):
+            embedding_space = "views"
+        else:
+            embedding_space = "backbone"
     if embedding_space not in ("views", "backbone", "bottleneck"):
         raise ValueError(f"\"embedding_space\" needs to be \"views\", \"backbone\" or \"bottleneck\", got "
                          f"{embedding_space!r}.")
@@ -1367,21 +1373,21 @@ def soft_counts_from_embeddings(
     coordinates: coordinates,
     embeddings: table_dict,
     window_size: int,
-    softcounts_extraction_method: str = "bace",
+    softcounts_extraction_method: str = "modularity",
     supervised_annotations: table_dict = None,
     animal_id: str = None,
     extract_pair: Any = None,
     embedding_gates: str = "Center",
-    states_per_gate: Union[int, list] = [16,4,4],
+    states_per_gate: Union[int, list] = 30,
     quality_threshold: float = 0.75,
     frac_bps_below: float = 0.5,
-    M_gates: int = 3,
+    M_gates: int = 1,
     n_micro: int = 200,
     lagtime: int = 3,
-    temporal_smooth_win: int = 3,
-    decode_method: str = "lookup",
-    decode_sticky: float = 0.4,
-    decode_emit_tau: float = 1.0,
+    temporal_smooth_win: int = 5,
+    decode_method: str = "viterbi_macro",
+    decode_sticky: float = 0.15,
+    decode_emit_tau: float = 0.25,
     split_factor: float = 3.0,
     table_suffix: str = "",
     social_share: Optional[float] = None,
