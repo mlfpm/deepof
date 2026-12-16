@@ -690,3 +690,69 @@ def test_msm_pcca_restricted_gates():
                          ({"macro_method": "spectral"}, ValueError), ({"split_factor": 0}, ValueError)]:
         with pytest.raises(error):
             deepof.post_hoc.get_contrastive_soft_counts_msm_pcca(prun, embeddings, **kwargs, **wrong)
+
+
+def test_consensus_partition_and_readout():
+    """Consensus partition eliminates unsupported orphan transition states, applies within-segment Viterbi decoding,
+    reports per-frame agreement votes, and integrates into soft_counts_from_embeddings (including focal animal)."""
+    rng = np.random.default_rng(42)
+    # 3 clean sticky states across 2 segments + noisy boundary flicker in 6 readouts
+    true_states = np.concatenate([np.repeat([0, 1, 2, 0, 1], 40), np.repeat([2, 0, 1, 2, 0], 40)])
+    n_frames, R = len(true_states), 6
+    L = np.zeros((n_frames, R), dtype=np.int16)
+    for r in range(R):
+        perm = rng.permutation(3)
+        col = perm[true_states].copy()
+        # Inject boundary disagreement (orphan candidates) + rare 1-frame flicker
+        flicker = rng.choice(n_frames, size=15, replace=False)
+        col[flicker] = rng.integers(0, 3, size=15)
+        L[:, r] = col
+    segments = [("v0", 0, 200), ("v1", 200, 400)]
+    labels, votes, info = deepof.post_hoc.consensus_partition(
+        L, k=3, min_support=0.5, segments=segments, decode_sticky=0.15,
+    )
+    assert labels.shape == (n_frames,) and set(np.unique(labels)) == {0, 1, 2}
+    assert info["unsupported_states"] == 0 and info["viterbi_sticky"] == 0.15
+    assert np.isfinite(votes).all() and (votes >= 0).all() and (votes <= 1).all()
+    assert votes.mean() > 0.85
+
+    # End-to-end optional consensus readout via soft_counts_from_embeddings on per-animal embeddings
+    from deepof.clustering import model_utils_new
+    prun = create_project("test_multi_topview", animal_ids=ANIMAL_IDS["test_multi_topview"],
+                          exp_conditions=TEST_CONDITIONS, frame_rate=25)
+    means = np.array([[0.0, 0.0, 0.0, 0.0], [6.0, 0.0, 0.0, 0.0], [0.0, 6.0, 0.0, 0.0]], dtype=np.float32)
+    emb_by_animal = {}
+    n_rows = 100 - 6 + 1
+    for animal in ("B", "W"):
+        tabs = {}
+        for k in prun._tables.keys():
+            st = np.repeat(rng.integers(3, size=10), 10)[:n_rows]
+            tabs[k] = means[st] + rng.normal(0, 0.3, (n_rows, 4)).astype(np.float32)
+        td = deepof.data.TableDict(tabs, typ="unsupervised_embedding", exp_conditions=prun.get_exp_conditions)
+        td._view_space = True
+        td._window_size = 6
+        emb_by_animal[animal] = td
+
+    sc = model_utils_new.soft_counts_from_embeddings(
+        coordinates=prun,
+        embeddings=emb_by_animal,
+        window_size=6,
+        softcounts_extraction_method="consensus",
+        states_per_gate="auto",
+        n_consensus_seeds=3,
+        n_micro=12,
+        lagtime=2,
+        consensus_animals="B",
+    )
+    assert list(sc.keys()) == ["B"]
+    assert hasattr(sc["B"], "_consensus_info") and hasattr(sc["B"], "_consensus_votes")
+    assert sc["B"]._consensus_info["k"] >= 2 and len(sc["B"]._consensus_info["seeds"]) == 3
+    for k in prun._tables.keys():
+        arr = deepof.data_loading.get_dt(sc["B"], k)
+        assert arr.shape == (n_rows, sc["B"]._consensus_info["k"])
+        assert np.allclose(arr.sum(axis=1), 1.0)
+        assert sc["B"]._consensus_votes[k].shape == (n_rows,)
+
+    # cluster_number_selection defaults to modularity and respects _view_space (center-only)
+    df = deepof.post_hoc.cluster_number_selection(emb_by_animal["B"], k_range=[2, 3, 4], n_micro=12, n_repeats=2)
+    assert df.attrs["method"] == "modularity"

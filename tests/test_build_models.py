@@ -2394,7 +2394,8 @@ def _fit_contrastive(out_path, epochs=2, teacher=None, **contrastive):
                                     encoder_type="TCN")
     return deepof.clustering.training.fit_contrastive(
         train_loader=train_loader, val_loader=val_loader, preprocessed_train={}, adjacency_matrix=adjacency,
-        meta_info=meta_info, common_cfg=common_cfg, teacher_cfg=teacher or utils.TurtleTeacherCfg(),
+        meta_info=meta_info, common_cfg=common_cfg,
+        teacher_cfg=teacher or utils.TurtleTeacherCfg(use_turtle_teacher=False),
         contrastive_cfg=utils.ContrastiveCfg(contrastive_window=12, **contrastive), writer=DummyWriter(),
         device=torch.device("cpu"),
     )
@@ -2404,10 +2405,12 @@ def test_fit_contrastive_options(tmp_path):
     # All optional parts of the contrastive training at once: regression teacher (nodes view), predictive loss,
     # prototypes from the first epoch and negative augmentations (single animal: block shuffle only)
     teacher = deepof.clustering.model_utils_new.TurtleTeacherCfg(
-        use_turtle_teacher=True, teacher_mode="regression", pca_nodes_dim=2)
+        use_turtle_teacher=True, teacher_mode="regression", include_nodes_view=True, include_edges_view=False,
+        regression_bottleneck_dim=0, pca_nodes_dim=2)
     model_val, _, _, logs = _fit_contrastive(
-        str(tmp_path), teacher=teacher, predictive_weight=1.0, proto_weight=0.5, proto_clusters=(2,),
-        proto_warmup_epochs=0, shift_view_mode="neg_aug", neg_aug_types=("shuffle",), neg_aug_block_len=(3, 4))
+        str(tmp_path), teacher=teacher, contrastive_loss_function="nce", predictive_weight=1.0, proto_weight=0.5,
+        proto_clusters=(2,), proto_warmup_epochs=0, shift_view_mode="neg_aug", neg_aug_types=("shuffle",),
+        neg_aug_block_len=(3, 4))
     assert isinstance(model_val, deepof.clustering.models_new.ContrastivePT)
     assert len(logs["train"]["total_loss"]) == 2 and all(torch.isfinite(torch.tensor(logs["train"]["total_loss"])))
     # Regression teacher only: no contrastive or predictive loss, no third view
@@ -2960,3 +2963,54 @@ def test_occlusion_view_and_zero_masking(tmp_path):
             teacher_cfg=deepof.clustering.model_utils_new.TurtleTeacherCfg(use_turtle_teacher=False),
             contrastive_cfg=deepof.clustering.model_utils_new.ContrastiveCfg(zero_mask_imputed=True),
         )
+
+
+def test_contrastive_config_defaults_and_ddp_hooks():
+    """Config dataclasses + resolve_model_configs act as the single source of truth for the finalized contrastive
+    recipe without silently falling back to projection space; teacher_model loaders disable DDP sharding."""
+    utils = deepof.clustering.model_utils_new
+    meta = {"frame_rate": 30.0, "angle_columns": ["a1"], "kinematics_columns": ["k1"], "shape_train": [(100, 44, 12)]}
+
+    # Default Contrastive config resolves to the finalized SoftCLT + 48-D bottleneck + equal 1:1:1:1 views recipe
+    common = utils.CommonFitCfg()
+    teacher = utils.TurtleTeacherCfg()
+    contrastive = utils.ContrastiveCfg()
+    utils.resolve_model_configs(common, teacher, contrastive, meta_info=meta)
+    assert common.model_name == "Contrastive" and common.encoder_type == "TCN"
+    assert teacher.use_turtle_teacher is True and teacher.teacher_mode == "regression"
+    assert teacher.regression_bottleneck_dim == 48 and teacher.regression_view_weights is None
+    assert teacher.include_edges_view is True and teacher.include_angles_view is True
+    assert teacher.include_kinematics_view is True and teacher.include_nodes_view is False
+    assert contrastive.contrastive_loss_function == "softclt" and contrastive.loss_space == "bottleneck"
+    assert contrastive.contrastive_weight == 2.0 and contrastive.temperature == 0.2
+    assert contrastive.contrastive_window == 30 and contrastive.temporal_lag_frames == 15
+
+    # Explicit bottleneck dim without explicit loss_space stays in bottleneck space (no silent projection fallback)
+    teacher64 = utils.TurtleTeacherCfg(regression_bottleneck_dim=64)
+    contrastive64 = utils.ContrastiveCfg()
+    utils.resolve_model_configs(utils.CommonFitCfg(), teacher64, contrastive64, meta_info=meta)
+    assert teacher64.regression_bottleneck_dim == 64 and contrastive64.loss_space == "bottleneck"
+
+    # Disabling teacher or bottleneck resolves loss_space to "projection" cleanly
+    teacher_off = utils.TurtleTeacherCfg(use_turtle_teacher=False)
+    contrastive_off = utils.ContrastiveCfg()
+    utils.resolve_model_configs(utils.CommonFitCfg(), teacher_off, contrastive_off, meta_info=meta)
+    assert contrastive_off.loss_space == "projection"
+
+    teacher_nobn = utils.TurtleTeacherCfg(regression_bottleneck_dim=0)
+    contrastive_nobn = utils.ContrastiveCfg()
+    utils.resolve_model_configs(utils.CommonFitCfg(), teacher_nobn, contrastive_nobn, meta_info=meta)
+    assert teacher_nobn.regression_bottleneck_dim is None and contrastive_nobn.loss_space == "projection"
+
+    # VaDE/VQVAE resolve to turtle teacher off by default
+    teacher_vade = utils.TurtleTeacherCfg()
+    utils.resolve_model_configs(utils.CommonFitCfg(model_name="VaDE"), teacher_vade, None, meta_info=meta)
+    assert teacher_vade.use_turtle_teacher is False and teacher_vade.teacher_mode == "turtle"
+    assert teacher_vade.include_nodes_view is True and teacher_vade.include_edges_view is False
+
+    # DDP hygiene: fit_contrastive materializes lazy parameters BEFORE DDP wrap, and teacher_model disables ddp_shard
+    import inspect
+    fit_src = inspect.getsource(deepof.clustering.training.fit_contrastive)
+    assert fit_src.index("_build_lazy_parameters(") < fit_src.index("model = DDP(")
+    tm_src = inspect.getsource(deepof.clustering.teacher_model)
+    assert tm_src.count("make_loader(") == tm_src.count("ddp_shard=False")

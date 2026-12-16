@@ -1275,13 +1275,14 @@ def _fit_microstates_kmeans(
     n_micro: int,
     min_micro_per_macro: int,
     N_clusters_per_gate: int,
+    standardize: bool = True,
 ):
     """
     Fit scaler + kmeans microstates on sampled frames from seg_spatial.
     """
     X_fit = _reservoir_sample(seg_spatial, int(sample_size), seed=seed)
     return _fit_microstates_on_sample(X_fit, seed=seed, n_micro=n_micro, min_micro_per_macro=min_micro_per_macro,
-                                      N_clusters_per_gate=N_clusters_per_gate)
+                                      N_clusters_per_gate=N_clusters_per_gate, standardize=standardize)
 
 
 def _fit_microstates_on_sample(X_fit: np.ndarray, *, seed: int, n_micro: int, min_micro_per_macro: int,
@@ -2097,23 +2098,23 @@ def get_contrastive_soft_counts_msm_pcca(
     animal_ids: list,
     window_size: int = 12,
     supervised_annotations=None,
-    N_clusters_per_gate: list = [16, 4, 4],
-    M_gates: int = 3,
+    N_clusters_per_gate: Union[int, list] = 30,
+    M_gates: int = 1,
     gate_edges: Optional[Dict[Any, np.ndarray]] = None,
     sample_size: int = 200000,
     random_state: int = 0,
     embedding_gates: Any = "Center",
-    temporal_smooth_win: Optional[int] = None,  # was 3; Viterbi replaces this
-    n_micro: int = 400,
+    temporal_smooth_win: Optional[int] = 5,
+    n_micro: int = 200,
     min_micro_per_macro: int = 3,
     lagtime: int = 3,
     # --- step 1: kinetic decode ---
     decode_method: str = "viterbi_macro",
-    decode_sticky: float = 0.4,
-    decode_emit_tau: float = 1.0,
+    decode_sticky: float = 0.15,
+    decode_emit_tau: float = 0.25,
     restrict_return_gates: Optional[Union[int, Sequence[int]]] = None,
     drop_out_of_gate: bool = True,
-    macro_method: str = "bace",
+    macro_method: str = "modularity",
     split_factor: Optional[float] = None,
     table_suffix: str = "",
     column_weights: Optional[np.ndarray] = None,
@@ -2134,11 +2135,12 @@ def get_contrastive_soft_counts_msm_pcca(
         runs on the same project (e.g. with different gates) do not overwrite each other's tables.
 
     macro_method:
-        "bace" (default since 2026-11) — microstates merged by the similarity of their transitions (see
-        _bace_groups), with the same kinetic decoding.
+        "modularity" (default) — microstates merged greedily by observed transition modularity (see _modularity_groups),
+        with kinetic decoding.
+        "bace" — microstates merged by the similarity of their transitions (see _bace_groups).
         "pcca" — PCCA macrostates (metastable sets).
-        "modularity", "pcca_counts" — experimental, on the observed transition counts (see _regroup_macrostates).
-        "kmeans" — geometric states instead: population-weighted k-means on the microstate centroids, with the same
+        "pcca_counts" — PCCA on symmetrized observed transition counts (see _regroup_macrostates).
+        "kmeans" — geometric states: population-weighted k-means on the microstate centroids, with the same
         kinetic decoding.
 
     split_factor:
@@ -2355,6 +2357,551 @@ def get_contrastive_soft_counts_msm_pcca(
     return soft_counts_tables
 
 
+def _modularity_merge_path(counts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Full greedy modularity merge sequence matching _modularity_groups and modularity Q(K) for every K.
+
+    Returns:
+        groups: int32 array of shape (n + 1, n), where row K gives the state (0..K-1) of each microstate.
+        q: float64 array of shape (n + 1,), where q[K] is the Newman modularity at K (q[0] is NaN).
+    """
+    E = (np.asarray(counts, dtype=np.float64) + np.asarray(counts, dtype=np.float64).T) / 2
+    E = E / max(E.sum(), 1e-300)
+    n = E.shape[0]
+    member = np.arange(n, dtype=np.int32)
+    groups = np.zeros((n + 1, n), dtype=np.int32)
+    q = np.full(n + 1, np.nan, dtype=np.float64)
+    groups[n] = member
+    q[n] = np.trace(E) - np.sum(E.sum(1) ** 2)
+    while E.shape[0] > 1:
+        a = E.sum(1)
+        gain = E - np.outer(a, a)
+        np.fill_diagonal(gain, -np.inf)
+        i, j = sorted(np.unravel_index(np.argmax(gain), gain.shape))
+        E[i] += E[j]
+        E[:, i] += E[:, j]
+        keep = np.arange(E.shape[0]) != j
+        E = E[keep][:, keep]
+        member = member.copy()
+        member[member == j] = i
+        member[member > j] -= 1
+        k = E.shape[0]
+        groups[k] = member
+        q[k] = np.trace(E) - np.sum(E.sum(1) ** 2)
+    return groups, q
+
+
+def _modularity_max_q(q: np.ndarray) -> int:
+    """Return K >= 2 maximizing modularity Q(K)."""
+    valid = np.where(np.arange(len(q)) >= 2, q, -np.inf)
+    return int(np.nanargmax(valid))
+
+
+def _nn_chain_average(D: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Frame-weighted average linkage (UPGMA) via nearest-neighbour chain (Murtagh 1983).
+
+    D: (n, n) symmetric distance matrix (modified in place); weights: (n,) positive point weights.
+    Returns (n - 1, 3) array of (a, b, height) merges.
+    """
+    n = D.shape[0]
+    D = D.astype(np.float64, copy=False)
+    np.fill_diagonal(D, np.inf)
+    w = np.asarray(weights, dtype=np.float64).copy()
+    active = np.ones(n, dtype=bool)
+    merges = []
+    chain = []
+    while len(merges) < n - 1:
+        if not chain:
+            chain.append(int(np.flatnonzero(active)[0]))
+        x = chain[-1]
+        y = int(np.argmin(D[x]))
+        if len(chain) > 1 and D[x, chain[-2]] <= D[x, y]:
+            y = chain[-2]
+        if len(chain) > 1 and y == chain[-2]:
+            chain.pop()
+            chain.pop()
+            height = float(D[x, y])
+            a, b = (x, y) if x < y else (y, x)
+            row = (w[a] * D[a] + w[b] * D[b]) / (w[a] + w[b])
+            row[a] = row[b] = np.inf
+            D[a, :] = row
+            D[:, a] = row
+            D[b, :] = np.inf
+            D[:, b] = np.inf
+            w[a] += w[b]
+            active[b] = False
+            merges.append((a, b, height))
+        else:
+            chain.append(y)
+    return np.asarray(merges, dtype=np.float64).reshape(-1, 3)
+
+
+def _cut_merges(merges: np.ndarray, n: int, k: int) -> np.ndarray:
+    """Cut an (n - 1, 3) merge tree from _nn_chain_average into k clusters (labels 0..k-1)."""
+    parent = np.arange(n)
+
+    def find(i):
+        root = i
+        while parent[root] != root:
+            root = parent[root]
+        while parent[i] != root:
+            parent[i], i = root, parent[i]
+        return root
+
+    if len(merges) > 0:
+        order = np.argsort(merges[:, 2], kind="stable")
+        for a, b, _ in merges[order[:max(n - k, 0)]]:
+            ra, rb = find(int(a)), find(int(b))
+            if ra != rb:
+                parent[rb] = ra
+    roots = np.array([find(i) for i in range(n)])
+    _, labels = np.unique(roots, return_inverse=True)
+    return labels.astype(np.int32)
+
+
+def _consensus_atom_coassoc(atoms: np.ndarray, counts: np.ndarray, atom_state: np.ndarray, k: int, n_labels: int) -> np.ndarray:
+    """Mean co-association (n_atoms, k) of every label-tuple atom with each consensus state 0..k-1."""
+    n_atoms, R = atoms.shape
+    share = np.zeros((R, k, n_labels), dtype=np.float64)
+    for r in range(R):
+        np.add.at(share[r], (atom_state, atoms[:, r]), counts)
+    share /= np.maximum(share.sum(axis=2, keepdims=True), 1e-300)
+    score = np.zeros((n_atoms, k), dtype=np.float64)
+    for r in range(R):
+        score += share[r][:, atoms[:, r]].T
+    return score / max(R, 1)
+
+
+def _consensus_state_support(atoms: np.ndarray, counts: np.ndarray, atom_state: np.ndarray, k: int, n_labels: int) -> np.ndarray:
+    """Per state 0..k-1: number of readouts (0..R) with a state whose plurality of frames lies in that state."""
+    R = atoms.shape[1]
+    support = np.zeros(k, dtype=np.int32)
+    for r in range(R):
+        table = np.zeros((n_labels, k), dtype=np.float64)
+        np.add.at(table, (atoms[:, r], atom_state), counts)
+        present = table.sum(axis=1) > 0
+        owners = table.argmax(axis=1)[present]
+        if len(owners):
+            support[np.unique(owners)] += 1
+    return support
+
+
+def _viterbi_decode_consensus(
+    labels: np.ndarray,
+    valid: np.ndarray,
+    inverse: np.ndarray,
+    atom_coassoc: np.ndarray,
+    k: int,
+    segments: Sequence[Tuple[Any, int, int]],
+    sticky: float = 0.15,
+) -> np.ndarray:
+    """Post-consensus temporal Viterbi decode over contiguous valid runs inside each segment."""
+    n_frames = len(labels)
+    if not segments or k < 2:
+        return labels
+    trans = np.full((k, k), 1e-9, dtype=np.float64)
+    for seg_entry in segments:
+        start, end = int(seg_entry[-2]), int(seg_entry[-1])
+        seg = labels[start:end]
+        if len(seg) < 2:
+            continue
+        ok = (seg[:-1] >= 0) & (seg[1:] >= 0)
+        if np.any(ok):
+            np.add.at(trans, (seg[:-1][ok], seg[1:][ok]), 1.0)
+    P = trans / np.maximum(trans.sum(axis=1, keepdims=True), 1e-12)
+    A = (1.0 - float(sticky)) * P + float(sticky) * np.eye(k, dtype=np.float64)
+    A /= np.maximum(A.sum(axis=1, keepdims=True), 1e-12)
+    counts_s = np.bincount(labels[valid], minlength=k).astype(np.float64)
+    pi = (counts_s + 1e-6) / max(counts_s.sum() + 1e-6 * k, 1e-12)
+    log_pi = np.log(np.maximum(pi, 1e-12))
+    log_A = np.log(np.maximum(A, 1e-12))
+
+    emit = np.maximum(atom_coassoc, 0.0) + 1e-6
+    emit /= emit.sum(axis=1, keepdims=True)
+    log_emit_atom = np.log(emit)
+
+    frame_atom = np.full(n_frames, -1, dtype=np.int32)
+    frame_atom[valid] = inverse
+    decoded = np.full(n_frames, -1, dtype=np.int16)
+    for seg_entry in segments:
+        start, end = int(seg_entry[-2]), int(seg_entry[-1])
+        fa = frame_atom[start:end]
+        ok = fa >= 0
+        if not np.any(ok):
+            continue
+        edges = np.flatnonzero(np.diff(np.r_[0, ok.astype(np.int8), 0]))
+        for a, b in zip(edges[::2], edges[1::2]):
+            path = _log_viterbi(log_pi, log_A, log_emit_atom[fa[a:b]])
+            decoded[start + a:start + b] = path.astype(np.int16)
+    return decoded
+
+
+def consensus_partition(
+    labels_matrix: np.ndarray,
+    k: int,
+    max_atoms: int = 8000,
+    min_support: float = 0.5,
+    segments: Optional[Sequence[Tuple[Any, int, int]]] = None,
+    decode_sticky: Optional[float] = 0.15,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Build a cleaned consensus partition of R readout label sequences into k states.
+
+    Combines R decoded partitions via frame-weighted average linkage on co-association over the top ``max_atoms``
+    label-tuple atoms, eliminates unsupported orphan transition states via the support rule (``min_support``),
+    orders states by descending frame count, and optionally applies post-consensus Viterbi decoding strictly within
+    ``segments`` (each entry ending in ``(start, end)``).
+
+    Args:
+        labels_matrix: Integer array of shape ``(n_frames, R)`` with state labels (``-1`` = invalid/missing).
+        k: Target number of consensus states.
+        max_atoms: Maximum number of distinct label-tuple atoms used in exact UPGMA linkage (remaining atoms are
+            assigned by highest mean co-association). Defaults to 8000.
+        min_support: Minimum fraction of readouts (in ``[0, 1]``) that must each map a state into a consensus state
+            for it to survive; unsupported states are absorbed into their highest co-association kept state while
+            cutting the linkage tree deeper to preserve ``k`` states. Set to 0 to disable. Defaults to 0.5.
+        segments: Optional sequence of ``(..., start, end)`` tuples marking contiguous video/animal segments for
+            post-consensus Viterbi decoding. None disables post-consensus Viterbi.
+        decode_sticky: Stickiness blended into the consensus transition matrix for post-consensus Viterbi (None or
+            < 0 disables decoding). Defaults to 0.15.
+
+    Returns:
+        labels: int16 array of shape ``(n_frames,)`` with consensus state indices ``0..k-1`` (``-1`` where invalid).
+        votes: float32 array of shape ``(n_frames,)`` giving per-frame readout agreement confidence in ``[0, 1]``
+            (NaN where invalid).
+        info: Dictionary of summary diagnostics (atoms, core_atoms, core_coverage, k_cut, orphans_merged,
+            min_support_share, unsupported_states, viterbi_sticky).
+    """
+    L = np.asarray(labels_matrix)
+    if L.ndim != 2 or L.shape[1] < 1:
+        raise ValueError(f"labels_matrix must have shape (n_frames, R) with R >= 1, got {L.shape}")
+    k = int(k)
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    n_frames, R = L.shape
+    valid = (L >= 0).all(axis=1)
+    Lv = np.ascontiguousarray(L[valid].astype(np.int32))
+    if len(Lv) == 0:
+        raise ValueError("No valid frames (all rows contain negative labels).")
+    atoms, inverse, counts = np.unique(Lv, axis=0, return_inverse=True, return_counts=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    n_atoms = len(atoms)
+    order = np.argsort(-counts, kind="stable")
+    core = order[:min(int(max_atoms), n_atoms)]
+    if len(core) < k:
+        raise ValueError(f"Only {len(core)} distinct label tuples for K = {k}: too few frames or readouts.")
+    A = atoms[core]
+    co = np.zeros((len(core), len(core)), dtype=np.float32)
+    for r in range(R):
+        co += A[:, r][:, None] == A[:, r][None, :]
+    D = 1.0 - co.astype(np.float64) / R
+    del co
+    merges = _nn_chain_average(D, counts[core])
+    del D
+    n_labels = int(Lv.max()) + 1
+    rest = order[len(core):]
+
+    def _assign_cut(k_cut):
+        core_labels = _cut_merges(merges, len(core), k_cut)
+        st = np.full(n_atoms, -1, dtype=np.int32)
+        st[core] = core_labels
+        if len(rest):
+            share_c = np.zeros((R, k_cut, n_labels), dtype=np.float64)
+            for r in range(R):
+                np.add.at(share_c[r], (core_labels, A[:, r]), counts[core])
+            share_c /= np.maximum(share_c.sum(axis=2, keepdims=True), 1e-300)
+            sc = np.zeros((len(rest), k_cut), dtype=np.float64)
+            for r in range(R):
+                sc += share_c[r][:, atoms[rest, r]].T
+            st[rest] = sc.argmax(axis=1)
+        return st
+
+    min_req = int(np.ceil(float(min_support) * R - 1e-12)) if (min_support is not None and min_support > 0) else 0
+    k_cut_used = k
+    if min_req <= 0 or len(core) == k:
+        atom_state = _assign_cut(k)
+    else:
+        max_k_cut = min(len(core) - 1, k + max(2 * k, 40))
+        best = None
+        for k_cut in range(k, max_k_cut + 1):
+            st = _assign_cut(k_cut)
+            sup = _consensus_state_support(atoms, counts, st, k_cut, n_labels)
+            n_sup = int((sup >= min_req).sum())
+            if best is None or n_sup > best[0]:
+                best = (n_sup, -k_cut, st, sup, k_cut)
+            if n_sup >= k:
+                break
+        _, _, st_raw, sup_raw, k_cut_used = best
+        if k_cut_used == k:
+            atom_state = st_raw
+        else:
+            sizes_raw = np.bincount(st_raw, weights=counts, minlength=k_cut_used)
+            rank_order = sorted(
+                range(k_cut_used),
+                key=lambda s: (int(sup_raw[s] >= min_req), int(sup_raw[s]), float(sizes_raw[s])),
+                reverse=True,
+            )
+            kept = np.array(sorted(rank_order[:k]), dtype=np.int32)
+            kept_map = np.full(k_cut_used, -1, dtype=np.int32)
+            kept_map[kept] = np.arange(k, dtype=np.int32)
+            atom_state = kept_map[st_raw]
+            orphans = atom_state < 0
+            if np.any(orphans):
+                kept_mask = ~orphans
+                share_k = np.zeros((R, k, n_labels), dtype=np.float64)
+                for r in range(R):
+                    np.add.at(share_k[r], (atom_state[kept_mask], atoms[kept_mask, r]), counts[kept_mask])
+                share_k /= np.maximum(share_k.sum(axis=2, keepdims=True), 1e-300)
+                sc_o = np.zeros((int(orphans.sum()), k), dtype=np.float64)
+                for r in range(R):
+                    sc_o += share_k[r][:, atoms[orphans, r]].T
+                atom_state[orphans] = sc_o.argmax(axis=1)
+
+    sizes = np.bincount(atom_state, weights=counts, minlength=k)
+    rank = np.empty(k, dtype=np.int32)
+    rank[np.argsort(-sizes, kind="stable")] = np.arange(k)
+    atom_state = rank[atom_state]
+
+    labels = np.full(n_frames, -1, dtype=np.int16)
+    labels[valid] = atom_state[inverse]
+
+    viterbi_applied = False
+    if segments is not None and decode_sticky is not None and decode_sticky >= 0 and k >= 2:
+        atom_coassoc = _consensus_atom_coassoc(atoms, counts, atom_state, k, n_labels)
+        labels = _viterbi_decode_consensus(labels, valid, inverse, atom_coassoc, k, segments, sticky=decode_sticky)
+        dec_sizes = np.bincount(labels[valid], minlength=k)
+        dec_rank = np.empty(k, dtype=np.int16)
+        dec_rank[np.argsort(-dec_sizes, kind="stable")] = np.arange(k, dtype=np.int16)
+        labels[valid] = dec_rank[labels[valid]]
+        viterbi_applied = True
+
+    final_valid = labels[valid].astype(np.int32)
+    agree_frames = np.zeros(len(final_valid), dtype=np.float32)
+    final_support = np.zeros(k, dtype=np.int32)
+    for r in range(R):
+        table = np.zeros((n_labels, k), dtype=np.float64)
+        np.add.at(table, (Lv[:, r], final_valid), 1.0)
+        present = table.sum(axis=1) > 0
+        owners = table.argmax(axis=1)
+        if np.any(present):
+            final_support[np.unique(owners[present])] += 1
+        agree_frames += (owners[Lv[:, r]] == final_valid)
+    votes = np.full(n_frames, np.nan, dtype=np.float32)
+    votes[valid] = agree_frames / max(R, 1)
+    info = {
+        "atoms": int(n_atoms),
+        "core_atoms": int(len(core)),
+        "core_coverage": float(counts[core].sum() / max(counts.sum(), 1)),
+        "k_cut": int(k_cut_used),
+        "orphans_merged": int(k_cut_used - k),
+        "min_support_share": float(final_support.min() / max(R, 1)) if k else 0.0,
+        "unsupported_states": int((final_support < min_req).sum()) if min_req > 0 else 0,
+        "viterbi_sticky": float(decode_sticky) if viterbi_applied else None,
+    }
+    return labels, votes, info
+
+
+def get_contrastive_soft_counts_consensus(
+    coordinates,
+    embeddings: Dict[str, np.ndarray],
+    animal_ids: list,
+    window_size: int = 12,
+    supervised_annotations=None,
+    N_clusters_per_gate: Optional[Union[int, str, list]] = None,
+    n_consensus_seeds: int = 10,
+    gate_edges: Optional[Dict[Any, np.ndarray]] = None,
+    sample_size: int = 200000,
+    random_state: int = 0,
+    embedding_gates: Any = "Center",
+    temporal_smooth_win: Optional[int] = 5,
+    n_micro: int = 200,
+    min_micro_per_macro: int = 3,
+    lagtime: int = 3,
+    decode_method: str = "viterbi_macro",
+    decode_sticky: float = 0.15,
+    decode_emit_tau: float = 0.25,
+    max_atoms: int = 8000,
+    min_support: float = 0.5,
+    consensus_decode_sticky: Optional[float] = 0.15,
+    table_suffix: str = "",
+    column_weights: Optional[np.ndarray] = None,
+    standardize: bool = True,
+):
+    """Multi-seed consensus modularity clustering of contrastive embeddings (no distance gates).
+
+    Fits ``n_consensus_seeds`` independent modularity microstate readouts (seeds ``random_state .. random_state + R - 1``),
+    selects ``K* = median(max_q)`` automatically when ``N_clusters_per_gate`` is ``None`` or ``"auto"``, decodes each
+    seed at ``K``, and combines them via :func:`consensus_partition` (frame-weighted co-association linkage, support
+    rule eliminating orphan transition states, and post-consensus Viterbi decoding).
+
+    Each returned ``TableDict`` carries ``._window_size``, ``._consensus_votes`` (dict of per-frame confidence in
+    ``[0, 1]`` per key), and ``._consensus_info`` (diagnostics including ``k``, ``max_q_per_seed``, ``orphans_merged``,
+    and ``min_support_share``).
+    """
+    n_seeds = int(n_consensus_seeds)
+    if n_seeds < 2:
+        raise ValueError(f"n_consensus_seeds must be >= 2 for consensus clustering, got {n_consensus_seeds}")
+
+    auto_k = N_clusters_per_gate is None or (isinstance(N_clusters_per_gate, str) and N_clusters_per_gate.lower() == "auto")
+    if not auto_k:
+        fixed_k = int(N_clusters_per_gate[0] if isinstance(N_clusters_per_gate, (list, tuple)) else N_clusters_per_gate)
+        if fixed_k < 2:
+            raise ValueError(f"N_clusters_per_gate must be >= 2 (or None/'auto'), got {N_clusters_per_gate!r}")
+    else:
+        fixed_k = None
+
+    if gate_edges is None and supervised_annotations is None:
+        gate_edges = compute_gate_edges(
+            coordinates=coordinates,
+            animal_ids=animal_ids,
+            keys=list(embeddings.keys()),
+            window_size=window_size,
+            supervised_annotations=supervised_annotations,
+            M_gates=1,
+            embedding_gates=embedding_gates,
+        )
+
+    keys, gates, gate_masks, Z_by_key, _ = _preprocess_gates(
+        coordinates=coordinates,
+        embeddings=embeddings,
+        animal_ids=animal_ids,
+        window_size=window_size,
+        supervised_annotations=supervised_annotations,
+        M_gates=1,
+        embedding_gates=embedding_gates,
+        gate_edges=gate_edges,
+    )
+
+    seeds = [int(random_state) + i for i in range(n_seeds)]
+    fit_k = fixed_k if fixed_k is not None else max(2, int(n_micro) // max(int(min_micro_per_macro), 1))
+
+    # Fit microstate MSM + observed counts once per seed
+    seed_models = {}
+    max_qs_by_gate = {gate: [] for gate in gates}
+    for s in seeds:
+        models = _fit_msmpcca_models(
+            keys=keys,
+            gates=gates,
+            gate_masks=gate_masks,
+            Z_by_key=Z_by_key,
+            embeddings=embeddings,
+            M_gates_eff=1,
+            N_clusters_per_gate=[fit_k],
+            sample_size=sample_size,
+            random_state=s,
+            n_micro=n_micro,
+            min_micro_per_macro=min_micro_per_macro,
+            lagtime=lagtime,
+            pcca=False,
+            column_weights=column_weights,
+            standardize=standardize,
+        )
+        seed_models[s] = models
+        for gate in gates:
+            m = models[gate][0]
+            if m is not None and m.get("counts") is not None:
+                _, q = _modularity_merge_path(m["counts"])
+                max_qs_by_gate[gate].append(_modularity_max_q(q))
+
+    table_path = os.path.join(coordinates._project_path, coordinates._project_name, "Tables")
+    soft_counts_tables = {}
+
+    for gate_idx, gate in enumerate(gates):
+        max_qs = max_qs_by_gate[gate]
+        if fixed_k is not None:
+            k_target = fixed_k
+        elif max_qs:
+            k_target = max(2, int(np.rint(np.median(max_qs))))
+        else:
+            k_target = 2
+
+        # Segment layout across keys
+        lengths = [int(_get_Z(Z_by_key, embeddings, key).shape[0]) for key in keys]
+        total_frames = int(sum(lengths))
+        segments = []
+        offset = 0
+        for key, length in zip(keys, lengths):
+            segments.append((key, offset, offset + length))
+            offset += length
+
+        # Regroup and decode each seed at k_target
+        L = np.full((total_frames, n_seeds), -1, dtype=np.int16)
+        for r, s in enumerate(seeds):
+            model = seed_models[s][gate][0]
+            if model is None:
+                continue
+            regrouped = _regroup_macrostates(
+                model, k_target, macro_method="modularity", seed=int(s + 1000 * gate_idx),
+            )
+            for key, start, end in segments:
+                Z0 = _get_Z(Z_by_key, embeddings, key)
+                mask = np.asarray(gate_masks[gate][0][key], dtype=bool)
+                P = np.full((Z0.shape[0], k_target), np.nan, dtype=np.float32)
+                for seg_s, seg_e in _mask_to_runs(mask, min_len=1):
+                    P[seg_s:seg_e, :] = _decode_segment_kinetic(
+                        Z0[seg_s:seg_e, :],
+                        regrouped,
+                        method=decode_method,
+                        sticky=decode_sticky,
+                        emit_tau=decode_emit_tau,
+                    )
+                if temporal_smooth_win and temporal_smooth_win > 1:
+                    finite_rows = np.isfinite(P).all(axis=1)
+                    if np.any(finite_rows):
+                        P_fill = np.where(np.isfinite(P), P, 0.0)
+                        P_sm = _temporal_smooth(P_fill, temporal_smooth_win)
+                        P_sm[~finite_rows] = np.nan
+                        P = P_sm
+                valid_rows = np.isfinite(P).all(axis=1)
+                lab = np.full(Z0.shape[0], -1, dtype=np.int16)
+                if np.any(valid_rows):
+                    lab[valid_rows] = np.argmax(P[valid_rows], axis=1).astype(np.int16)
+                L[start:end, r] = lab
+
+        labels, votes, info = consensus_partition(
+            L,
+            k=k_target,
+            max_atoms=max_atoms,
+            min_support=min_support,
+            segments=segments,
+            decode_sticky=consensus_decode_sticky,
+        )
+
+        gate_tag = _gate_to_tag(gate)
+        out_tables = {}
+        votes_by_key = {}
+        eye_k = np.eye(k_target, dtype=np.float32)
+        for key, start, end in segments:
+            lab = labels[start:end]
+            onehot = np.full((len(lab), k_target), np.nan, dtype=np.float32)
+            ok = lab >= 0
+            if np.any(ok):
+                onehot[ok] = eye_k[lab[ok]]
+            table_path_key = os.path.join(
+                table_path, key, f"{key}_soft_counts_consensus_{gate_tag}{table_suffix}"
+            )
+            out_tables[key] = deepof.utils.save_dt(
+                onehot, table_path_key, coordinates._very_large_project
+            )
+            votes_by_key[key] = votes[start:end]
+
+        td = deepof.data.TableDict(
+            out_tables,
+            typ="unsupervised_counts",
+            table_path=table_path,
+            exp_conditions=coordinates.get_exp_conditions,
+        )
+        td._window_size = int(window_size)
+        td._consensus_votes = votes_by_key
+        td._consensus_info = {
+            **info,
+            "k": int(k_target),
+            "max_q_per_seed": [int(q) for q in max_qs],
+            "seeds": list(seeds),
+        }
+        soft_counts_tables[gate] = td
+
+    return soft_counts_tables
+
+
 def _knee(k: np.ndarray, y: np.ndarray, increasing: bool) -> Optional[int]:
     """Knee of a curve (kneedle on the min-max normalized curve): K with the largest distance to the chord."""
     ok = np.isfinite(y)
@@ -2408,7 +2955,7 @@ def _pcca_memberships_fast(P: np.ndarray, pi: np.ndarray, n_macrostates: int) ->
 
 def cluster_number_selection(
     embeddings: table_dict,
-    method: str = "bace",
+    method: str = "modularity",
     k_range: Sequence[int] = range(4, 41, 2),
     n_micro: int = 200,
     lagtime: int = 3,
@@ -2416,6 +2963,7 @@ def cluster_number_selection(
     n_repeats: int = 5,
     sample_size: int = 200000,
     random_state: int = 0,
+    standardize: Optional[bool] = None,
 ) -> pd.DataFrame:
     """Criteria for choosing the number of clusters of the MSM-based soft count extraction (embedding_per_video).
 
@@ -2440,8 +2988,8 @@ def cluster_number_selection(
 
     Args:
         embeddings (table_dict): Embeddings per experiment (as returned by embedding_per_video).
-        method (str): Soft count extraction method to evaluate: "bace" (default), "msm" (PCCA), "kmeans" or "combined" (PCCA with the
-            split of oversized states; n_clusters then holds the final number of clusters per K).
+        method (str): Soft count extraction method to evaluate: "modularity" (default), "bace", "msm" (PCCA), "kmeans", "combined" (PCCA with the
+            split of oversized states; n_clusters then holds the final number of clusters per K), or "pcca_counts".
         k_range (Sequence[int]): Numbers of clusters (for "combined": PCCA states before the split) to evaluate.
         n_micro (int): Number of microstates, at least 3 * max(k_range) are used. Use the same as for embedding_per_video.
         lagtime (int): MSM lag time in frames, as in embedding_per_video.
@@ -2449,6 +2997,8 @@ def cluster_number_selection(
         n_repeats (int): Number of bootstrap repeats for the stability (0: skip).
         sample_size (int): Number of samples for fitting the microstates.
         random_state (int): Random seed.
+        standardize (bool): Whether to scale embedding columns to unit variance before fitting microstates. None (default):
+            follows embeddings._view_space (False for view/bottleneck embeddings, True for backbone embeddings).
 
     Returns:
         pd.DataFrame: One row per K with the criteria; df.attrs["suggested"]: suggested K per criterion.
@@ -2471,10 +3021,12 @@ def cluster_number_selection(
         segments.extend(Z[s:e] for s, e in _mask_to_runs(np.isfinite(Z).all(axis=1), min_len=lagtime + 2))
     if not segments:
         raise ValueError("No embedding segments long enough for the MSM lag time.")
+    if standardize is None:
+        standardize = not getattr(embeddings, "_view_space", False)
     k_max = int(k_values.max())
     scaler, kmeans, n_micro_eff = _fit_microstates_kmeans(
         seg_spatial=segments, sample_size=sample_size, seed=random_state, n_micro=max(int(n_micro), 3 * k_max),
-        min_micro_per_macro=3, N_clusters_per_gate=k_max)
+        min_micro_per_macro=3, N_clusters_per_gate=k_max, standardize=bool(standardize))
     dtrajs = _segments_to_dtrajs(seg_temporal=segments, scaler=scaler, kmeans=kmeans)
     reference = _fit_msm_on_dtrajs(dtrajs, lagtime)
     if reference is None:  # pragma: no cover

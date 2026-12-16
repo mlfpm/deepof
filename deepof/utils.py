@@ -2863,6 +2863,10 @@ def _pp_pass1_collect_samples(
             if tab.isna().all().all():
                 pbar.update()
                 continue
+            coord_cols = [c for c in tab.columns if isinstance(c, tuple) and len(c) == 2 and c[1] in ("x", "y")]
+            if coord_cols and tab[coord_cols].isna().all().all():
+                pbar.update()
+                continue
 
             valid_keys.append(key)
             tab = _pp_filter_low_variance(tab, filter_low_variance)
@@ -3793,10 +3797,8 @@ def mask_outliers(
         n_std (int): Number of standard deviations over the moving average to be considered an outlier
         mode (str): If "and" (default) both x and y have to be marked in order to call an outlier. If "or", one is enough.
         test (str): "moving_average" (default): deviation from the moving average larger than n_std standard deviations
-            of the deviations; also flags fast genuine movement (16-22 % of the positions in the fastest 5 % of the
-            frames on DooM data). "spike": positions that jump away and come back within 2 frames (spike_mask, n_std
-            robust standard deviations of the frame-to-frame steps; mode is not used). TODO: "moving_average" stays the
-            default only until "spike" is validated (2026-11), then the switch is removed.
+            of the deviations. "spike": positions that jump away and come back within 2 frames (spike_mask, n_std
+            robust standard deviations of the frame-to-frame steps; mode is not used).
 
     Returns
         mask (pd.DataFrame): Bi-variate mask over time_series. True indicates an outlier.
@@ -4080,10 +4082,8 @@ def rolling_speed(
         shift (int): Window shift for rolling speed calculation.
         typ (str): Type of dataset. Intended for internal usage only.
         centered (bool): If False (default), the speed at frame t is the distance between t - shift and t, averaged
-            over the frames t - window + 1 ... t, i.e. it lags the positions by about shift frames. If True, the
-            centred difference (t - shift / 2 to t + shift / 2) averaged over a window centred on t: no lag.
-            TODO: the lagging variant is kept as the default only until the centred one is validated (2026-11), then
-            "centered" becomes the only behaviour and this switch is removed.
+            over the frames t - window + 1 ... t, i.e. it lags the positions by about shift frames. If True, uses a
+            centred difference (t - shift / 2 to t + shift / 2) averaged over a window centred on t.
 
     Returns:
         speeds (pd.DataFrame): Data frame containing 2D speeds for each body part in the original data or their consequent derivatives.
@@ -4232,29 +4232,38 @@ def filter_short_bouts(
     confidence_indices: np.ndarray,
     min_confidence: float = 0.0,
     min_bout_duration: int = None,
-):  # pragma: no cover
+):
     """Filter out cluster assignment bouts shorter than min_bout_duration.
 
     Args:
-        cluster_assignments (np.ndarray): Array of cluster assignments.
+        cluster_assignments (np.ndarray): Array of cluster assignments (integer cluster IDs or boolean mask).
         cluster_confidence (np.ndarray): Array of cluster confidence values.
         confidence_indices (np.ndarray): Array of confidence indices.
         min_confidence (float): Minimum confidence value.
-        min_bout_duration (int): Minimum bout duration in frames.
+        min_bout_duration (int): Minimum bout duration in frames. If None, defaults to the mean bout length
+            (averaged over True bouts only when cluster_assignments is boolean, so non-bout False gaps do not
+            inflate the threshold).
 
     Returns:
         np.ndarray: Mask of confidence indices to keep.
 
     """
+    assignments = np.asarray(cluster_assignments)
+    if assignments.size == 0:
+        return np.asarray(confidence_indices, dtype=bool).copy()
+
     # Compute bout lengths, and filter out bouts shorter than min_bout_duration
-    bout_lengths = np.diff(
-        np.where(
-            np.diff(np.concatenate([[np.inf], cluster_assignments, [np.inf]])) != 0
-        )[0]
-    )
+    changes = np.where(
+        np.diff(np.concatenate([[np.inf], assignments, [np.inf]])) != 0
+    )[0]
+    bout_lengths = np.diff(changes)
 
     if min_bout_duration is None:
-        min_bout_duration = np.mean(bout_lengths)
+        if assignments.dtype == bool:
+            true_lengths = bout_lengths[assignments[changes[:-1]]]
+            min_bout_duration = float(np.mean(true_lengths)) if len(true_lengths) > 0 else 0.0
+        else:
+            min_bout_duration = float(np.mean(bout_lengths)) if len(bout_lengths) > 0 else 0.0
 
     confidence_indices[
         np.repeat(bout_lengths, bout_lengths) < min_bout_duration

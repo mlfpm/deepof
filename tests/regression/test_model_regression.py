@@ -163,6 +163,10 @@ def test_vade_full_pipeline_regression(encoder_type):
         dist_standardize="groupwise",
         speed_standardize="groupwise",
         coord_standardize="groupwise",
+        per_animal=False,
+        align_per_window=False,
+        include_angles=False,
+        include_kinematics=False,
     )
 
 
@@ -316,6 +320,10 @@ def test_vqvae_full_pipeline_regression(encoder_type):
         dist_standardize="groupwise",
         speed_standardize="groupwise",
         coord_standardize="groupwise",
+        per_animal=False,
+        align_per_window=False,
+        include_angles=False,
+        include_kinematics=False,
     )
 
 
@@ -449,6 +457,10 @@ def test_contrastive_full_pipeline_regression(encoder_type):
         dist_standardize="groupwise",
         speed_standardize="groupwise",
         coord_standardize="groupwise",
+        per_animal=False,
+        align_per_window=False,
+        include_angles=False,
+        include_kinematics=False,
     )
 
 
@@ -488,6 +500,10 @@ def test_contrastive_full_pipeline_regression(encoder_type):
         temperature=0.1,
         contrastive_similarity_function="cosine",
         contrastive_loss_function="nce",
+        contrastive_weight=1.0,
+        contrastive_window=12,
+        loss_space="projection",
+        temporal_lag_frames=0,
         beta=0.1,
         tau=0.1,
         aug_min_shift=1,

@@ -203,8 +203,7 @@ def load_project(
         interpolation_std (int): maximum number of standard deviations to interpolate.
         outlier_test (str): outlier test of remove_outliers (deepof.utils.mask_outliers): "moving_average" (default) or
             "spike" (positions that jump away and come back within two frames; does not flag fast genuine
-            movement). TODO: the default stays "moving_average" only until "spike" is validated (2026-11), then the
-            switch is removed.
+            movement).
         likelihood_tol (float): likelihood threshold for outlier detection.
         animal_presence_threshold (float): Threshold for the quality of the tracking. If the quality is below this threshold, the animal is considered to be absent.
         model (str): model to use for pose estimation. Defaults to 'mouse_topview' (as described in the documentation).
@@ -456,8 +455,7 @@ class Project:
             interpolation_std (int): maximum number of standard deviations to interpolate.
             outlier_test (str): outlier test of remove_outliers (deepof.utils.mask_outliers): "moving_average" (default) or
                 "spike" (positions that jump away and come back within two frames; does not flag fast genuine
-                movement). TODO: the default stays "moving_average" only until "spike" is validated (2026-11), then
-                the switch is removed.
+                movement).
             likelihood_tol (float): likelihood threshold for outlier detection.
             animal_presence_threshold (float): Threshold for the quality of the tracking. If the quality is below this threshold, the animal is considered to be absent.
             model (str): model to use for pose estimation. Defaults to 'mouse_topview' (as described in the documentation).
@@ -2064,7 +2062,7 @@ class Coordinates:
             center_group (bool): Only for a body part as center. If True, all animals are centered on this body part of the first animal (the distances between the animals are kept); if False (default), every animal on its own.
             polar (bool) States whether the coordinates should be converted to polar values.
             speed (int): States the derivative of the positions to report. Speed is returned if 1, acceleration if 2, jerk if 3, etc.
-            centered_speed (bool): Only with speed: the derivatives centred on the frame instead of lagging it by about two frames (see deepof.utils.rolling_speed; TODO: the lagging default is kept only until the centred variant is validated, then this switch is removed).
+            centered_speed (bool): Only with speed: if True, compute derivatives centred on the frame instead of lagging it by about two frames (see deepof.utils.rolling_speed). Defaults to False.
             align (str): Selects the body part to which later processes will align the frames with (see preprocess in table_dict documentation).
             align_inplace (bool): Only valid if align is set. Aligns the vector that goes from the origin to the selected body part with the y-axis, for all timepoints (default).
             to_video (bool): Undoes the scaling to mm back to the pixel scaling from the original video 
@@ -2353,7 +2351,7 @@ class Coordinates:
             center_group (bool): Only for a body part as center. If True, all animals are centered on this body part of the first animal; if False (default), every animal on its own.
             polar (bool) States whether the coordinates should be converted to polar values.
             speed (int): States the derivative of the positions to report. Speed is returned if 1, acceleration if 2, jerk if 3, etc.
-            centered_speed (bool): Only with speed: the derivatives centred on the frame instead of lagging it by about two frames (see deepof.utils.rolling_speed; TODO: the lagging default is kept only until the centred variant is validated, then this switch is removed).
+            centered_speed (bool): Only with speed: if True, compute derivatives centred on the frame instead of lagging it by about two frames (see deepof.utils.rolling_speed). Defaults to False.
             align (str): Selects the body part to which later processes will align the frames with (see preprocess in table_dict documentation).
             align_inplace (bool): Only valid if align is set. Aligns the vector that goes from the origin to the selected body part with the y-axis, for all timepoints (default).
             to_video (bool): Undoes the scaling to mm back to the pixel scaling from the original video 
@@ -3022,6 +3020,39 @@ class Coordinates:
         """Retrieve all available information associated with the arena."""
         return self._arena, self._arena_dims, self._scales
 
+    def _rescale_project_tables(self, key: str, old_scale, new_scale) -> None:
+        """Rescale stored project tables (coords, distances, areas) in mm when an arena's scale changes.
+
+        Only project-internal tables are updated; the user's source tracking tables are never touched.
+        """
+        if old_scale is None or new_scale is None:
+            return
+        old_px, old_mm = float(old_scale[2]), float(old_scale[3])
+        new_px, new_mm = float(new_scale[2]), float(new_scale[3])
+        if old_px <= 0 or new_px <= 0 or old_mm <= 0 or new_mm <= 0:
+            return
+        factor = (new_mm / new_px) / (old_mm / old_px)
+        if not np.isfinite(factor) or np.isclose(factor, 1.0):
+            return
+
+        dtype = self._bit_precision.dtype if hasattr(self._bit_precision, "dtype") else np.float64
+        for tab_dict, power, suffix in (
+            (self._tables, 1, ""),
+            (self._distances, 1, "_dist"),
+            (self._areas, 2, "_area"),
+        ):
+            if tab_dict is None or key not in tab_dict:
+                continue
+            tab = get_dt(tab_dict, key)
+            scaled = (tab * (factor ** power)).astype(dtype)
+            raw_ref = dict.__getitem__(tab_dict, key)
+            target_path = (
+                raw_ref
+                if isinstance(raw_ref, dict)
+                else os.path.join(self._project_path, self._project_name, "Tables", key, key + suffix)
+            )
+            tab_dict[key] = _save_replacing_table(scaled, target_path, self._very_large_project)
+
     def edit_arenas(
         self, video_keys: list = None, arena_type: str = None, verbose: bool = True
     ):  # pragma: no cover
@@ -3100,26 +3131,29 @@ class Coordinates:
 
         # update the scales and arena parameters
         image_export_path=os.path.join(self._project_path, self._project_name, "Arena_detection")
-        pathlist= [os.path.join(".",image_export_path,file) for file in os.listdir(image_export_path) if file.endswith(edit_tag+'.png')]         
+        pathlist = (
+            [os.path.join(image_export_path, file) for file in os.listdir(image_export_path) if file.endswith(edit_tag + '.png')]
+            if os.path.isdir(image_export_path)
+            else []
+        )
 
         if overwrite_old:
             for key in video_keys:
+                old_scale = self._scales[key]
                 self._roi_dicts[key] = edited_roi_dicts[key]
                 self._arena_params[key] = edited_arena_params[key]
                 self._scales[key] = edited_scales[key]
-                # Overwrite old extracted arena images with new ones
-                for path in pathlist:
-                    path_no_tag = path.replace(edit_tag + '.png', '.png')
-                    if os.path.isfile(path):
-                        os.replace(path, path_no_tag)
+                self._rescale_project_tables(key, old_scale, edited_scales[key])
+            # Overwrite old extracted arena images with new ones
+            for path in pathlist:
+                path_no_tag = path.replace(edit_tag + '.png', '.png')
+                if os.path.isfile(path):
+                    os.replace(path, path_no_tag)
+            self.save(timestamp=False)
         else:
             for path in pathlist:
                 if os.path.isfile(path):
                     os.remove(path)
-
-
-
-            self.save(timestamp=False)
 
         if verbose:
             print("Done!")
@@ -3321,6 +3355,22 @@ class Coordinates:
                 pickle.dump(file, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
+    def _available_bodyparts(self) -> set:
+        """Unprefixed body part names present in this project's skeleton/tables."""
+        if self._connectivity is not None and hasattr(self._connectivity, "nodes"):
+            return set(self._connectivity.nodes())
+        first = get_dt(self._tables, next(iter(self._tables.keys())))
+        prefixes = [f"{a}_" for a in (self._animal_ids or []) if a]
+        parts = set()
+        for col in first.columns:
+            bp = col[0] if isinstance(col, tuple) else str(col)
+            for p in prefixes:
+                if bp.startswith(p):
+                    bp = bp[len(p):]
+                    break
+            parts.add(bp)
+        return parts
+
     @deepof.data_loading._suppress_warning(
         warn_messages=[
             "adjacency_matrix will return a scipy.sparse array instead of a matrix in Networkx 3.0."
@@ -3338,22 +3388,22 @@ class Coordinates:
         align_video_lengths: bool = False,
         #other info
         precomputed_tab_dict: table_dict = None,
-        center: str = False,
+        center: Optional[Union[str, bool]] = None,
         polar: bool = False,
-        align: str = None,
+        align: Optional[Union[str, bool]] = None,
         preprocess: bool = True,
         scale: str = "standard",
         dist_standardize: str = "groupwise",
         speed_standardize: str = "groupwise",
         coord_standardize: str = "groupwise",
         return_as_paths: bool = None,
-        include_angles: bool = False,
+        include_angles: Optional[bool] = None,
         mouse_size_normalization: bool = False,
         include_imputation_mask: bool = False,
-        include_kinematics: bool = False,
-        align_per_window: bool = False,
+        include_kinematics: Optional[bool] = None,
+        align_per_window: Optional[bool] = None,
         frame_mask: dict = None,
-        per_animal: bool = False,
+        per_animal: Optional[bool] = None,
         social_context: bool = True,
         social_range: float = 0.75,
         social_absent_partner: Optional[str] = None,
@@ -3364,32 +3414,39 @@ class Coordinates:
     ) -> table_dict:
         """Generate a dataset with all specified features.
 
+        Defaults align with the finalized DeepOF contrastive recipe (per-animal egocentric windows centered on
+        "Center" and aligned on "Spine_1" per window, angles + kinematics + proximity-faded social context, stored
+        window ~1.47 s to provide shift room around a 1.0 s model window). Pass explicit values (e.g. center="arena",
+        align=False, per_animal=False, include_angles=False, include_kinematics=False) to override for legacy or
+        VaDE/VQVAE setups.
+
         Args:
-            animal_id (str): Name of the animal to process. If None (default) all animals are included in a multi-animal graph.
+            animal_id (str): Name of the animal to process. If None (default) all animals are included (per-animal by default for multi-animal projects).
+            window_size (int): Stored window length in frames. If None (default), uses ~1.47 s (round(44 * fps / 30), parity-matched to a 1.0 s model window) so contrastive time shifts fit without clipping.
             bin_size (Union[int,str]): bin size for time filtering. None (default, with bin_index None): the whole videos.
             bin_index (Union[int,str]): index of the bin of size bin_size to select along the time dimension. Denotes exact start position in the time domain if given as string.
             precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
             samples_max (int): Maximum number of windows per video. If the longest video has more windows at window_step, the window step of ALL videos is raised to the smallest multiple of window_step that keeps it within samples_max (every k-th window: whole videos are used, the frames within a window stay consecutive); meta_info["window_step"] gives the step used. None: window_step as given (all windows, more memory).
             align_video_lengths (bool): If True, all videos are cut to the length of the shortest one, so that every video has the same weight in training. If False (default), all frames of all videos are used.
             precomputed_tab_dict (table_dict): table_dict object for further graph processing. None (default) builds it on the spot.
-            center (str): Name of the body part on which the coordinates are centered: all animals on this body part of the first animal, so that the distances within and between the animals are kept, and the position in the arena is not part of the input. 'arena' or False (default): centered on the arena, the position in the arena stays in the coordinates.
-            polar (bool) States whether the coordinates should be converted to polar values.
-            align (str): Selects the body part to which later processes will align the frames with (see preprocess in table_dict documentation). The frames are rotated around the center, so with a body part as center (e.g. "Center" and align="Spine_1") the coordinates are the posture relative to the body axis of the first animal.
+            center (str or bool): Body part on which coordinates are centered, or 'arena'/False to keep arena coordinates. None (default): 'arena' if polar=True, else 'Center' when present in the skeleton (otherwise 'arena').
+            polar (bool): States whether the coordinates should be converted to polar values.
+            align (str or bool): Body part to align frames to, or False to disable alignment. None (default): when preprocess=True and centered on a body part, picks the first available of ('Spine_1', 'neck', 'head', 'Nose').
             preprocess (bool): whether to preprocess the data to pass to autoencoders. If False, node features and distance-weighted adjacency matrices on the raw data are returned.
             dist_standardize (str): standardize distance columns as a group (groupwise, default) or individually (per_column)
             speed_standardize (str): standardize speed columns as a group (groupwise, default) or individually (per_column)
-            return_as_paths (bool): wheter the preprocessed data should only returned as a path to the data storage location or loaded in the RAM in full
-            include_angles (bool): If True, the windows additionally contain the (unsigned, unscaled) angles between three connected body parts as a third array next to nodes and edges. They are not used as model input, but as targets of the regression teacher (include_angles_view in train_deepof_model). Defaults to False.
-            mouse_size_normalization (bool): If True, the coordinates of each animal are divided by its own body length, which removes size differences between animals but distorts the positions of the animals relative to each other. If False (default), the coordinates of all animals are divided by one shared body length, so that distances between animals are preserved. Speeds and distances are normalized per animal in both cases.
+            return_as_paths (bool): whether the preprocessed data should only be returned as paths to storage or loaded into RAM in full.
+            include_angles (bool): If True, windows additionally contain unsigned angles between three connected body parts as a third array (targets for the regression teacher). None (default): True when preprocess=True, precomputed_tab_dict is None, and angles exist.
+            mouse_size_normalization (bool): If True, coordinates of each animal are divided by its own body length. If False (default), coordinates share one body length (per_animal normalizes each focal animal by its own body length regardless).
             include_imputation_mask (bool): If True, every node gets a fourth feature next to x, y and speed: 1 if its position was imputed because of a low likelihood or a missing animal, else 0 (see get_imputation_mask). Only the contrastive model can be trained on it. Defaults to False.
-            include_kinematics (bool): If True, the third array additionally contains (after the angles, if included) the unscaled kinematics of get_kinematics (speed, acceleration and posture wavelet bands per animal, change of the distances between animals), computed from the positions before alignment (meta_info["kinematics_columns"]). Not a model input, but the targets of the kinematics view of the regression teacher (include_kinematics_view in train_deepof_model). Not available with precomputed_tab_dict. Defaults to False.
-            align_per_window (bool): Only with body parts as center and align, and coord_standardize="groupwise" or None. If True, every window is aligned on its centre frame (window_size // 2, the centre of the crop the models take): all frames are shifted and rotated together so that in that frame the center body part (of the first animal) is at 0 and the align body part on the y-axis. Movement and turning within the window stay in the coordinates, the position and direction in the arena do not. If False (default), every frame is centered and rotated on its own (posture only). Speeds are the true speeds of the body parts in both cases.
-            frame_mask (dict): {video: boolean array over all frames of its table}. Only the frames that are True enter the statistics of the scaling (body length per video, global scalers) and the kinematics (the other frames are interpolated there, see get_kinematics); all frames are scaled and windowed. E.g. the frames without tracking errors. None (default): all frames. Statistics are global in any case (one standardization of all videos; the body length per video is the median Nose - Tail_base distance of the frames in which the animal moves).
-            per_animal (bool): Only for projects with several animals (ignored otherwise, single-animal datasets do not change). If True, every animal gets its own windows: its own body parts (without the id prefix, so one model with shared weights sees all animals) centered and aligned on itself and divided by its own body length, with one standardization fitted on all animals. The windows have the keys "<video>::<animal>"; meta_info["per_animal"] is True, the fourth return value is a dictionary {animal: table_dict} and global_scaler["body_length"] is {animal: {video: ...}} (embedding_per_video handles both). Needs body parts as center and align and is not available for very large projects. Defaults to False.
-            social_context (bool): Only with per_animal. If True (default), the windows of an animal additionally contain what each other animal does relative to it (deepof.utils.social_context_features: position of its nose, center and tail base, body direction, movement and nose contacts, in the animal's own frame and faded with the distance, so that an animal far away gives zeros whatever it does). They are stored as additional nodes after the body parts (meta_info["social_nodes"], ["social_partners"], ["social_columns"]), which only the contrastive model can use (own stream, see ContrastivePT).
+            include_kinematics (bool): If True, the third array additionally contains unscaled kinematics from get_kinematics (targets for the regression teacher). Not available with precomputed_tab_dict. None (default): True when preprocess=True and precomputed_tab_dict is None.
+            align_per_window (bool): Only with body parts as center and align, and coord_standardize="groupwise" or None. If True, every window is aligned on its centre frame (window_size // 2) so movement and turning within the window stay in the coordinates while arena position/heading are removed. None (default): True whenever its preconditions are satisfied.
+            frame_mask (dict): {video: boolean array over all frames of its table}. Only the frames that are True enter the statistics of the scaling (body length per video, global scalers) and the kinematics (the other frames are interpolated there, see get_kinematics); all frames are scaled and windowed. None (default): all frames.
+            per_animal (bool): Only for projects with several animals (ignored otherwise). If True, every animal gets its own focal windows under "<video>::<animal>" with one shared scaler. None (default): True whenever several animals are present, animal_id is None, preprocess=True, center != 'arena', not return_as_paths, and (not social_context or align).
+            social_context (bool): Only with per_animal. If True (default), windows of an animal additionally contain proximity-faded features of each partner as trailing social nodes (only supported by the contrastive model).
             social_range (float): Distance in body lengths at which the social context has faded to 1 / e. Defaults to 0.75.
-            social_absent_partner (str): Social context in frames in which a partner is absent (no tracked body part): "zero" (zeros, no invented partner) or "interpolate" (linear interpolation over the absence, the behaviour up to 0.9.0). None (default): taken from pretrained_scaler, i.e. as when the training data were prepared ("interpolate" for scalers of data prepared before 0.9.1), "zero" for new data.
-            centered_speed (bool): Speeds of the nodes centred on the frame instead of lagging it by about two frames (deepof.utils.rolling_speed). None (default): taken from pretrained_scaler as social_absent_partner, False for new data. TODO: the lagging default is kept only until the centred variant is validated (2026-11), then this switch is removed.
+            social_absent_partner (str): Social context in frames in which a partner is absent (no tracked body part): "zero" (zeros, no invented partner) or "interpolate" (linear interpolation over the absence, the behaviour up to 0.9.0). None (default): taken from pretrained_scaler ("interpolate" for pre-0.9.1 scalers), "zero" for new data.
+            centered_speed (bool): Speeds of the nodes centred on the frame instead of lagging it by about two frames (deepof.utils.rolling_speed). None (default): taken from pretrained_scaler as social_absent_partner, False for new data.
             Both choices are stored in meta_info and in the returned scaler, so that a later preprocessing with that scaler (embedding_per_video, readouts) repeats them.
             _focal, _fit_only: internal (one animal of a per_animal dataset: body part names without id prefix; only the samples for the shared scaler).
 
@@ -3397,9 +3454,29 @@ class Coordinates:
             merged_features: A graph-based dataset.
 
         """
-        if include_kinematics and precomputed_tab_dict is not None:
+        if include_kinematics is True and precomputed_tab_dict is not None:
             raise ValueError("include_kinematics is not available with precomputed_tab_dict")
-        center = center if center else "arena"
+        if return_as_paths is None:
+            return_as_paths = self._very_large_project
+
+        bodyparts = self._available_bodyparts() if (center is None or align is None) else set()
+        if center is None:
+            center = "arena" if polar else ("Center" if "Center" in bodyparts else "arena")
+        else:
+            center = center if center else "arena"
+        if align is False:
+            align = None
+        elif align is None and center != "arena" and preprocess:
+            align = next((bp for bp in ("Spine_1", "neck", "head", "Nose") if bp in bodyparts and bp != center), None)
+        if include_angles is None:
+            include_angles = bool(precomputed_tab_dict is None and preprocess and self._angles is not None)
+        if include_kinematics is None:
+            include_kinematics = bool(precomputed_tab_dict is None and preprocess)
+        if align_per_window is None:
+            align_per_window = bool(
+                preprocess and center != "arena" and align and coord_standardize != "per_column"
+            )
+
         if polar and center != "arena":
             raise ValueError("Polar coordinates can only be centered on the arena (center='arena').")
         if align_per_window and (center == "arena" or not align or not preprocess or coord_standardize == "per_column"):
@@ -3413,13 +3490,21 @@ class Coordinates:
             if missing or wrong:
                 raise ValueError(f"frame_mask needs one boolean array per video with one entry per frame; missing: "
                                  f"{missing}, wrong length: {wrong}.")
-        if return_as_paths is None:
-            return_as_paths = self._very_large_project
         choices = resolve_preprocessing_choices(
             dict(social_absent_partner=social_absent_partner, centered_speed=centered_speed),
             kwargs.get("pretrained_scaler"))
         social_absent_partner, centered_speed = choices["social_absent_partner"], choices["centered_speed"]
         several_animals = bool(self._animal_ids) and len(self._animal_ids) > 1 and bool(self._animal_ids[0])
+        if per_animal is None:
+            per_animal = bool(
+                several_animals
+                and not _focal
+                and animal_id is None
+                and preprocess
+                and center != "arena"
+                and not return_as_paths
+                and (not social_context or align)
+            )
         if (per_animal and several_animals) or _focal:
             if ((animal_id is not None and not _focal) or not preprocess or center == "arena" or return_as_paths
                     or (social_context and not align)):
@@ -3443,9 +3528,14 @@ class Coordinates:
         prefix = f"{ids[0]}_" if ids[0] and not _focal else ""  # _focal: body part names without the id prefix
         reference = None if center == "arena" else prefix + center
 
-        # Defaults to 1 second windows if no window size is given
+        # Defaults to ~1.47 s stored window (44 frames at 30 fps, 37 at 25 fps, parity-matched to a 1.0 s model
+        # window so contrastive time shifts fit cleanly without clipping)
         if window_size is None:
-            window_size= int(np.round(self._frame_rate))
+            model_win = max(1, int(np.round(self._frame_rate)))
+            stored_win = max(model_win, int(np.round(44.0 * float(self._frame_rate) / 30.0)))
+            if stored_win % 2 == 0 and model_win % 2 == 1:
+                stored_win += 1
+            window_size = stored_win
         
         N_steps=5
         if precomputed_tab_dict is not None:           
@@ -4170,72 +4260,77 @@ class Coordinates:
         self,
         preprocessed_object: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
         adjacency_matrix: np.ndarray = None,
+        meta_info: Optional[dict] = None,
         #binning info
         bin_size=None,
         bin_index=None,
         precomputed_bins=None,
         samples_max=None,
-        #model info
-        embedding_model: str = "VaDE",
-        encoder_type: str = "recurrent",
-        batch_size: int = 64,
-        latent_dim: int = 4,
-        epochs: int = 150,
-        log_history: bool = True,
+        #model info (None defers to CommonFitCfg / TurtleTeacherCfg / VaDECfg / ContrastiveCfg defaults)
+        embedding_model: Optional[str] = None,
+        encoder_type: Optional[str] = None,
+        batch_size: Optional[int] = None,
+        latent_dim: Optional[int] = None,
+        epochs: Optional[int] = None,
+        log_history: Optional[bool] = None,
         log_hparams: bool = False,
-        n_clusters: int = 10,
-        kmeans_loss: float = 0.0,
-        temperature: float = 0.1,
-        contrastive_similarity_function: str = "cosine",
-        contrastive_loss_function: str = "nce",
-        beta: float = 0.1,
-        tau: float = 0.1,
+        n_clusters: Optional[int] = None,
+        kmeans_loss: Optional[float] = None,
+        temperature: Optional[float] = None,
+        contrastive_similarity_function: Optional[str] = None,
+        contrastive_loss_function: Optional[str] = None,
+        beta: Optional[float] = None,
+        tau: Optional[float] = None,
         output_path: str = "",
-        pretrained: str = False,
-        save_checkpoints: bool = False,
+        pretrained: Optional[str] = False,
+        save_checkpoints: Optional[bool] = None,
         save_weights: bool = True,
         input_type: str = False,
-        run: int = 0,
-        kl_annealing_mode: str = "linear",
-        kl_warmup: int = 15,
-        reg_cat_clusters: float = 0.0,
-        recluster: bool = False,
-        interaction_regularization: float = 0.0,
+        run: Optional[int] = None,
+        kl_annealing_mode: Optional[str] = None,
+        kl_warmup: Optional[int] = None,
+        reg_cat_clusters: Optional[float] = None,
+        recluster: Optional[bool] = None,
+        interaction_regularization: Optional[float] = None,
         bootstrap_training: bool = False,
         bootstrap_block_len: int = 250,
-        random_seed: int = 0,
+        random_seed: Optional[int] = None,
         **kwargs,
     ) -> Tuple:  # pragma: no cover
-        """Annotates coordinates using a deep unsupervised autoencoder.
+        """Annotates coordinates using a deep unsupervised autoencoder or contrastive model.
+
+        Model-specific arguments left as None inherit the defaults from the config dataclasses in
+        deepof.clustering.model_utils_new (CommonFitCfg, TurtleTeacherCfg, VaDECfg, ContrastiveCfg).
 
         Args:
             preprocessed_object (tuple): Tuple containing a preprocessed object (X_train, y_train, X_test, y_test).
             adjacency_matrix (np.ndarray): adjacency matrix of the connectivity graph to use.
+            meta_info (dict): Metadata dictionary returned by get_graph_dataset.
             bin_size (Union[int,str]): bin size for time filtering.
             bin_index (Union[int,str]): index of the bin of size bin_size to select along the time dimension. Denotes exact start position in the time domain if given as string.
             precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
             samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-            embedding_model (str): Name of the embedding model to use. Must be one of VQVAE (default), VaDE, or contrastive.
-            encoder_type (str): Encoder architecture to use. Must be one of "recurrent", "TCN", and "transformer".
-            batch_size (int): Batch size for training.
-            latent_dim (int): Dimention size of the latent space.
-            epochs (int): Maximum number of epochs to train the model. Actual training might be shorter, as the model will stop training when validation loss stops decreasing.
+            embedding_model (str): Name of the embedding model to use: "Contrastive" (default), "VaDE", or "VQVAE".
+            encoder_type (str): Encoder architecture to use: "TCN" (default), "recurrent", or "transformer".
+            batch_size (int): Batch size for training (None: CommonFitCfg default).
+            latent_dim (int): Latent dimension size (None: CommonFitCfg default).
+            epochs (int): Maximum number of epochs to train the model (None: CommonFitCfg default).
             log_history (bool): Whether to log the history of the model to TensorBoard.
             log_hparams (bool): Whether to log the hyperparameters of the model to TensorBoard.
-            n_components (int): Number of latent clusters for the embedding model to use.
+            n_clusters (int): Number of latent clusters for VaDE/VQVAE models.
             kmeans_loss (float): Weight of the gram loss, which adds a regularization term to VaDE and VQVAE models which penalizes the correlation between the dimensions in the latent space.
-            temperature (float): temperature parameter for the contrastive loss functions. Higher values put harsher penalties on negative pair similarity.
-            contrastive_similarity_function (str): similarity function between positive and negative pairs. Must be one of 'cosine' (default), 'euclidean', 'dot', and 'edit'.
-            contrastive_loss_function (str): contrastive loss function. Must be one of 'nce' (default), 'dcl', 'fc', and 'hard_dcl'. See specific documentation for details.
+            temperature (float): Temperature parameter for contrastive loss functions (None: ContrastiveCfg default).
+            contrastive_similarity_function (str): Similarity function between positive and negative pairs (None: ContrastiveCfg default).
+            contrastive_loss_function (str): Contrastive loss function (None: ContrastiveCfg default, "softclt").
             beta (float): Beta (concentration) parameter for the hard_dcl contrastive loss. Higher values lead to 'harder' negative samples.
             tau (float): Tau parameter for the dcl and hard_dcl contrastive losses, indicating positive class probability.
             output_path (str): Path to save the trained model and all log files.
             pretrained (str): Whether to load a pretrained model. If False, model is trained from scratch. If not, must be the path to a saved model.
-            save_checkpoints (bool): Whether to save checkpoints of the model during training. Defaults to False.
+            save_checkpoints (bool): Whether to save checkpoints of the model during training.
             save_weights (bool): Whether to save the weights of the model during training. Defaults to True.
             input_type (str): Type of the preprocessed_object passed as the first parameter. See deepof.data.TableDict for more details.
             run (int): Run number for the model. Used to save the model and log files. Optional.
-            kl_annealing_mode (str): Mode of the KL annealing. Must be one of "linear", or "sigmoid".
+            kl_annealing_mode (str): Mode of the KL annealing. Must be one of "linear", "sigmoid", or "tf_sigmoid".
             kl_warmup (int): Number of epochs to warm up the KL annealing.
             reg_cat_clusters (bool): whether to penalize uneven cluster membership in the latent space, by minimizing the KL divergence between cluster membership and a uniform categorical distribution.
             recluster (bool): whether to recluster after training using a Gaussian Mixture Model. Only valid for VaDE.
@@ -4255,20 +4350,6 @@ class Coordinates:
         preprocessed_train, _= preprocessed_object
         pt_shape=get_dt(preprocessed_train,list(preprocessed_train.keys())[0], only_metainfo=True)['shape']
 
-        #get available memory -10% as buffer
-        #available_mem=psutil.virtual_memory().available*0.9
-        #calculate maximum number of rows that fit in memory based on table info 
-        #N_rows_max=int(available_mem/((pt_shape[1]+11)*pt_shape[2]*8))
-        #if samples_max is None:
-        #    samples_max=N_rows_max
-        #elif samples_max>N_rows_max:
-        #    warning_message = (
-        #    "\033[38;5;208m\n"
-        #    "Warning! The selected number of samples may exceed your available memory."
-        #    "\033[0m"
-        #)
-        #    warnings.warn(warning_message)
-
         bin_info=_preprocess_time_bins(coordinates=self, bin_size=bin_size,bin_index=bin_index,precomputed_bins=precomputed_bins, tab_dict_for_binning=preprocessed_object[0], samples_max=samples_max)
         bin_info_test=_preprocess_time_bins(coordinates=self, bin_size=bin_size,bin_index=bin_index,precomputed_bins=precomputed_bins, tab_dict_for_binning=preprocessed_object[1], samples_max=samples_max)
         bin_info.update(bin_info_test)
@@ -4279,11 +4360,14 @@ class Coordinates:
         # get full pretrained model path
         if pretrained:
             pretrained = os.path.join(self._project_path, self._project_name, "Trained_models","models",pretrained)  
+        else:
+            pretrained = None
 
         try:
             model_val, model_score, model_part, log_summary = deepof.clustering.training.train_deepof_model(
                 preprocessed_object=preprocessed_object,
                 adjacency_matrix=adjacency_matrix,
+                meta_info=meta_info,
                 model_name=embedding_model,
                 encoder_type=encoder_type,
                 batch_size=batch_size,

@@ -655,10 +655,15 @@ def test_get_graph_dataset(mode, sampler, test_videos, full_nan_table, dist_stan
 
     assert isinstance(graph_dset, tuple)
     assert isinstance(adj_matrix, np.ndarray)
-    assert isinstance(to_preprocess, deepof.data.TableDict)
+    if meta_info.get("per_animal"):
+        assert isinstance(to_preprocess, dict)
+        to_preprocess_dicts = list(to_preprocess.values())
+    else:
+        assert isinstance(to_preprocess, deepof.data.TableDict)
+        to_preprocess_dicts = [to_preprocess]
 
     # verify correct bit precision for all created table objects
-    tab_dicts=(graph_dset[0], graph_dset[1], to_preprocess)
+    tab_dicts = (graph_dset[0], graph_dset[1], *to_preprocess_dicts)
 
     for tab_dict in tab_dicts:
         for key in tab_dict:
@@ -678,20 +683,24 @@ def test_get_graph_dataset(mode, sampler, test_videos, full_nan_table, dist_stan
     
     # data from nan table was removed
     if full_nan_table:
-        assert len(graph_dset[0])==0
+        if meta_info.get("per_animal"):
+            assert not any(k.startswith(f"{key_with_nans}::") for k in graph_dset[0])
+        else:
+            assert len(graph_dset[0])==0
         assert isinstance(meta_info, dict) and len(meta_info['shape_train'])==3
 
 
 def test_get_graph_dataset_angles_and_mask():
     # Angles only add a third array, the imputation mask a fourth node channel; nodes and edges stay unchanged
     prun = create_project("test_multi_topview", animal_ids=["B", "W"])
-    kwargs = dict(center="Center", align="Spine_1", window_size=10, window_step=5, test_videos=0)
-    plain = prun.get_graph_dataset(**kwargs)[0][0]
-    with_angles, meta_info = prun.get_graph_dataset(include_angles=True, **kwargs)[:2]
+    kwargs = dict(center="Center", align="Spine_1", window_size=10, window_step=5, test_videos=0,
+                  per_animal=False, align_per_window=False)
+    plain = prun.get_graph_dataset(include_angles=False, include_kinematics=False, **kwargs)[0][0]
+    with_angles, meta_info = prun.get_graph_dataset(include_angles=True, include_kinematics=False, **kwargs)[:2]
     # Kinematics: after the angles in the third array, from the positions before alignment
     with_kin, kin_info = prun.get_graph_dataset(include_angles=True, include_kinematics=True, **kwargs)[:2]
-    single, kin_single = prun.get_graph_dataset(include_kinematics=True, animal_id="W", **kwargs)[:2]
-    single_plain, single_info = prun.get_graph_dataset(animal_id="W", **kwargs)[:2]
+    single, kin_single = prun.get_graph_dataset(include_angles=False, include_kinematics=True, animal_id="W", **kwargs)[:2]
+    single_plain, single_info = prun.get_graph_dataset(include_angles=False, include_kinematics=False, animal_id="W", **kwargs)[:2]
     first = sorted(prun._tables.keys())[0]
     kinematics = deepof.data_loading.get_dt(prun.get_kinematics(), first)
     pos = deepof.data_loading.get_dt(prun.get_coords(center="arena"), first)
@@ -703,7 +712,8 @@ def test_get_graph_dataset_angles_and_mask():
     with pytest.raises(ValueError, match="precomputed_tab_dict"):
         prun.get_graph_dataset(include_kinematics=True, precomputed_tab_dict=prun.get_coords(), **kwargs)
     # Imputation mask: a fourth node channel (binary), nodes and edges stay unchanged
-    with_mask, mask_info = prun.get_graph_dataset(include_imputation_mask=True, **kwargs)[:2]
+    with_mask, mask_info = prun.get_graph_dataset(include_angles=False, include_kinematics=False,
+                                                  include_imputation_mask=True, **kwargs)[:2]
     bodyparts = [c[0] for c in mask_info["node_columns"] if isinstance(c, tuple) and c[1] == "x"]
     key = list(plain.keys())[0]
     lik = deepof.data_loading.get_dt(prun.get_quality(), key)[bodyparts].to_numpy()
@@ -752,7 +762,8 @@ def test_get_graph_dataset_center_and_speeds():
     # between the animals unchanged); speeds from the unrotated positions, independent of position and direction
     prun = create_project("test_multi_topview", animal_ids=["B", "W"])
     get_dt = deepof.data_loading.get_dt
-    kwargs = dict(align="Spine_1", window_size=10, window_step=5, test_videos=0)
+    kwargs = dict(align="Spine_1", window_size=10, window_step=5, test_videos=0,
+                  per_animal=False, align_per_window=False)
     key = sorted(prun._tables.keys())[0]
     tab = get_dt(prun.get_graph_dataset(center="Center", **kwargs)[3], key)
     raw, speeds = get_dt(prun.get_coords(), key), get_dt(prun.get_coords(speed=1), key)
@@ -777,7 +788,7 @@ def test_get_graph_dataset_window_downsampling():
     # animal; every video keeps its own length (align_video_lengths=False by default)
     prun = create_project("test_multi_topview", animal_ids=["B", "W"])
     get_dt = deepof.data_loading.get_dt
-    kwargs = dict(center="Center", align="Spine_1", window_size=10, window_step=2, test_videos=0)
+    kwargs = dict(center="Center", align="Spine_1", window_size=10, window_step=2, test_videos=0, per_animal=False)
     full, full_info = prun.get_graph_dataset(samples_max=None, **kwargs)[:2]
     n = {key: len(get_dt(full[0], key)[0]) for key in full[0].keys()}
     cap = max(n.values()) // 3
@@ -789,7 +800,7 @@ def test_get_graph_dataset_window_downsampling():
             assert np.array_equal(b, a[::factor])
     lengths = prun.get_table_lengths()
     assert all(n[key] == (lengths[key] - 10) // 2 + 1 for key in n)
-    per_animal_info = prun.get_graph_dataset(per_animal=True, samples_max=cap, **kwargs)[1]
+    per_animal_info = prun.get_graph_dataset(samples_max=cap, **{**kwargs, "per_animal": True})[1]
     assert per_animal_info["window_step"] == 2 * factor
 
 
@@ -802,7 +813,8 @@ def test_get_graph_dataset_window_alignment_and_frame_mask():
     lengths = prun.get_table_lengths()
     mask = {k: np.arange(n) < n // 2 for k, n in lengths.items()}
     kwargs = dict(center="Center", align="Spine_1", window_size=10, window_step=5, test_videos=0, frame_mask=mask,
-                  dist_standardize="groupwise", speed_standardize="groupwise", coord_standardize="groupwise")
+                  per_animal=False, dist_standardize="groupwise", speed_standardize="groupwise",
+                  coord_standardize="groupwise")
     windows, meta, _, tabs, scaler = prun.get_graph_dataset(align_per_window=True, **kwargs)
     with pytest.raises(ValueError, match="frame_mask"):
         prun.get_graph_dataset(**{**kwargs, "frame_mask": {}})
@@ -988,7 +1000,7 @@ def test_get_graph_dataset_per_animal():
                                    social_context=False, **dict(kwargs, include_kinematics=False))[0][0]
     assert all(np.array_equal(a, b) for k in train.keys() for a, b in zip(get_dt(train, k), get_dt(again, k)))
     with pytest.raises(ValueError, match="per_animal"):
-        prun.get_graph_dataset(per_animal=True, window_size=10)  # arena-centred
+        prun.get_graph_dataset(per_animal=True, center="arena", window_size=10)  # arena-centred
     # Social context (default): additional nodes after the unchanged body parts, bounded, per partner
     social, social_info = prun.get_graph_dataset(per_animal=True, **kwargs)[:2]
     n_social = social_info["social_nodes"]
@@ -1129,3 +1141,82 @@ def test_resolve_preprocessing_choices():
     assert resolve({"centered_speed": True}, {"body_length": {}})["centered_speed"] is True
     with pytest.raises(ValueError):
         resolve({"social_absent_partner": "other"}, None)
+
+
+def test_edit_arenas_rescales_tables_and_saves():
+    """edit_arenas rescales project-internal coords, distances (linearly) and areas (quadratically) when scales
+    change, leaves angles invariant, saves on overwrite (not on cancel), and never touches source files."""
+    from tests.test_objects.test_objects import patched
+    prun = create_project("test_multi_topview", animal_ids=["B", "W"])
+    key = next(iter(prun._tables.keys()))
+    orig_tab = deepof.data_loading.get_dt(prun._tables, key).copy()
+    orig_dist = deepof.data_loading.get_dt(prun._distances, key).copy()
+    orig_area = deepof.data_loading.get_dt(prun._areas, key).copy()
+    orig_ang = deepof.data_loading.get_dt(prun._angles, key).copy()
+    old_scale = list(prun._scales[key])
+    # Halving the pixel diameter doubles mm/px -> coords and distances x2, areas x4
+    new_scale = [old_scale[0], old_scale[1], old_scale[2] / 2.0, old_scale[3]]
+
+    saved_calls = []
+
+    def fake_get_arenas(**kw):
+        return (
+            {key: list(new_scale)},
+            {key: prun._arena_params[key]},
+            {key: prun._roi_dicts[key]},
+            {key: prun._video_resolution[key]},
+        )
+
+    def fake_save(*args, **kwargs):
+        saved_calls.append((args, kwargs))
+
+    # Cancelled overwrite: nothing rescaled, save() NOT called
+    with patched(
+        (deepof.data, "DISPLAY_AVAILABLE", True),
+        (deepof.arena_utils, "get_arenas", fake_get_arenas),
+        (deepof.custom_gui, "confirm_action", lambda *a, **kw: False),
+        (prun, "save", fake_save),
+    ):
+        prun.edit_arenas(video_keys=[key], verbose=False)
+    assert len(saved_calls) == 0
+    assert np.allclose(deepof.data_loading.get_dt(prun._tables, key).to_numpy(), orig_tab.to_numpy(), equal_nan=True)
+
+    # Confirmed overwrite: tables/distances x2, areas x4, angles unchanged, save() called once
+    with patched(
+        (deepof.data, "DISPLAY_AVAILABLE", True),
+        (deepof.arena_utils, "get_arenas", fake_get_arenas),
+        (deepof.custom_gui, "confirm_action", lambda *a, **kw: True),
+        (prun, "save", fake_save),
+    ):
+        prun.edit_arenas(video_keys=[key], verbose=False)
+    assert len(saved_calls) == 1
+    assert prun._scales[key] == new_scale
+    assert np.allclose(deepof.data_loading.get_dt(prun._tables, key).to_numpy(), orig_tab.to_numpy() * 2.0, equal_nan=True)
+    assert np.allclose(deepof.data_loading.get_dt(prun._distances, key).to_numpy(), orig_dist.to_numpy() * 2.0, equal_nan=True)
+    assert np.allclose(deepof.data_loading.get_dt(prun._areas, key).to_numpy(), orig_area.to_numpy() * 4.0, equal_nan=True)
+    assert np.allclose(deepof.data_loading.get_dt(prun._angles, key).to_numpy(), orig_ang.to_numpy(), equal_nan=True)
+
+
+def test_get_graph_dataset_contrastive_defaults():
+    """Default get_graph_dataset aligns with the finalized contrastive recipe (per-animal, egocentric window alignment,
+    angles, kinematics, proximity-faded social context, ~1.47 s stored window)."""
+    prun = create_project("test_multi_topview", animal_ids=["B", "W"])
+    prun._frame_rate = 25
+    (train, _), meta_info, _, tabs, _ = prun.get_graph_dataset(test_videos=0)
+    assert meta_info["per_animal"] is True
+    assert meta_info["center"] == "Center" and meta_info["align"] == "Spine_1"
+    assert meta_info["align_per_window"] is True
+    assert meta_info["social_nodes"] == 6 and meta_info["social_partners"] == 1
+    assert len(meta_info.get("angle_columns", [])) > 0
+    assert len(meta_info.get("kinematics_columns", [])) > 0
+    assert meta_info["shape_train"][0][1] == 37  # 25 fps -> 37-frame stored window around 25-frame (1 s) model window
+    assert isinstance(tabs, dict) and set(tabs.keys()) == {"B", "W"}
+
+    # Explicit overrides disable alignment / per-animal cleanly
+    (_, _), legacy_meta, _, legacy_tabs, _ = prun.get_graph_dataset(
+        center="arena", align=False, per_animal=False, include_angles=False, include_kinematics=False,
+        window_size=12, test_videos=0,
+    )
+    assert not legacy_meta.get("per_animal") and legacy_meta["center"] == "arena" and legacy_meta["align"] is None
+    assert legacy_meta["align_per_window"] is False
+    assert isinstance(legacy_tabs, deepof.data.TableDict)

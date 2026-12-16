@@ -526,7 +526,7 @@ def step_contrastive_distill(
         raise RuntimeError("ctx.edge_index is required for contrastive augmentation!")
     
     contrastive_cfg=getattr(ctx, "contrastive_cfg", None)
-    window_len = getattr(ctx, "window_len", None) or contrastive_cfg.contrastive_window
+    window_len = getattr(ctx, "window_len", None) or contrastive_cfg.contrastive_window or base.window_size
     neg_min_shift, neg_max_shift = _hard_negative_shift_range(contrastive_cfg, window_len)
     
     a_full = recompute_edges(x_full, edge_index)
@@ -1438,14 +1438,6 @@ def train_deepof_model(
     )
     if teacher_freeze_at is False:  # None means "use the default", so False disables freezing
         teacher_cfg.teacher_freeze_at = None
-    if common_cfg.model_name == "contrastive" and use_turtle_teacher is None and not (
-        not continue_training and common_cfg.pretrained and os.path.exists(common_cfg.pretrained)
-    ):
-        # Default contrastive recipe (bn48_softclt_w2 + equal 1:1:1:1 regression views):
-        # multi-view regression teacher in a 48-D shared bottleneck with Target-Guided SoftCLT.
-        teacher_cfg.use_turtle_teacher = True
-    if teacher_cfg.teacher_mode is None:  # cluster assignments (TURTLE) conflict with the contrastive loss
-        teacher_cfg.teacher_mode = "regression" if common_cfg.model_name == "contrastive" else "turtle"
 
     vade_cfg = _make_cfg(
         VaDECfg,
@@ -1569,53 +1561,27 @@ def train_deepof_model(
         lejepa_t_max = lejepa_t_max,
     )
 
-    # Finalized contrastive defaults when the caller leaves them unspecified (None):
-    # edges + angles + kinematics (when present in meta_info) + social at equal 1:1:1:1 weights
-    # (regression_view_weights=None), 48-D shared bottleneck, Target-Guided SoftCLT (w=2.0, tau=0.2, 0.5 s lag).
-    # Explicit caller arguments (e.g. contrastive_loss_function="nce" or use_turtle_teacher=False) are untouched.
-    if common_cfg.model_name == "contrastive" and teacher_cfg.use_turtle_teacher and teacher_cfg.teacher_mode == "regression":
-        if include_edges_view is None:
-            teacher_cfg.include_edges_view = True
-        if include_angles_view is None:
-            teacher_cfg.include_angles_view = bool(meta_info and meta_info.get("angle_columns"))
-        if include_kinematics_view is None:
-            teacher_cfg.include_kinematics_view = bool(meta_info and meta_info.get("kinematics_columns"))
-        if include_nodes_view is None:
-            teacher_cfg.include_nodes_view = not (
-                teacher_cfg.include_edges_view or teacher_cfg.include_angles_view or teacher_cfg.include_kinematics_view
-            )
-        if contrastive_loss_function is None:
-            contrastive_cfg.contrastive_loss_function = "softclt"
-        if str(contrastive_cfg.contrastive_loss_function).lower() == "softclt":
-            if regression_bottleneck_dim is None and loss_space is None:
-                teacher_cfg.regression_bottleneck_dim = 48
-                contrastive_cfg.loss_space = "bottleneck"
-            if contrastive_weight is None:
-                contrastive_cfg.contrastive_weight = 2.0
-            if temperature is None:
-                contrastive_cfg.temperature = 0.2
-            if temporal_lag_frames is None and meta_info and meta_info.get("frame_rate"):
-                contrastive_cfg.temporal_lag_frames = max(1, int(round(0.5 * float(meta_info["frame_rate"]))))
-
     # Verify inputs on the resolved configs
     continue_training = _continue_mode(continue_training)
     if continue_training and (pretrained is None or not os.path.exists(pretrained)):
         raise ValueError(f"continue_training=\"{continue_training}\" needs an existing checkpoint as \"pretrained\", "
                          f"got {pretrained!r}.")
+    deepof.clustering.model_utils_new.resolve_model_configs(
+        common_cfg=common_cfg,
+        teacher_cfg=teacher_cfg,
+        contrastive_cfg=contrastive_cfg,
+        meta_info=meta_info,
+        preprocessed_object=preprocessed_object,
+        continue_training=continue_training,
+    )
     if continue_training == "resume":  # the configs come from the checkpoint, only the data is checked
         deepof.clustering.model_utils_new.check_model_inputs(
             preprocessed_object=preprocessed_object, adjacency_matrix=adjacency_matrix, meta_info=meta_info,
         )
     else:
         required_inputs = {
-            "encoder_type": encoder_type,
-            "batch_size": batch_size,
-            "latent_dim": latent_dim,
-            "epochs": epochs,
             "output_path": output_path,
         }
-        if continue_training == "distill":  # the architecture comes from the checkpoint
-            del required_inputs["encoder_type"], required_inputs["latent_dim"]
         deepof.clustering.model_utils_new.check_model_inputs(
             preprocessed_object=preprocessed_object,
             adjacency_matrix=adjacency_matrix,
@@ -1672,6 +1638,15 @@ def train_deepof_model_base(
         print(f"Loading pretrained weights from {common_cfg.pretrained}")
         model, log_summary, spec, load_report = deepof.clustering.model_utils_new.load_model_from_ckpt(common_cfg.pretrained, device=device)
         return unwrap_dp(model), None, None, log_summary
+
+    deepof.clustering.model_utils_new.resolve_model_configs(
+        common_cfg=common_cfg,
+        teacher_cfg=teacher_cfg,
+        contrastive_cfg=contrastive_cfg,
+        meta_info=meta_info,
+        preprocessed_object=preprocessed_object,
+        continue_training=continue_training,
+    )
 
     # ----------------------------------------------------
     # Check for possible multiprocessing
@@ -1887,6 +1862,9 @@ def fit_VQVAE(
     n_batches_per_epoch = len(train_loader)
 
     model_name = "vqvae"
+    deepof.clustering.model_utils_new.resolve_model_configs(
+        common_cfg=common_cfg, teacher_cfg=teacher_cfg, contrastive_cfg=None, model_name=model_name,
+    )
     rebuild_spec={
         "deepof_version": DEEPOF_VERSION,
         "model_name": model_name,
@@ -2316,8 +2294,16 @@ def fit_contrastive(
     n_batches_per_epoch = len(train_loader)
 
     model_name = "contrastive"
-    window_len = int(contrastive_cfg.contrastive_window)
     full_window = int(train_loader.dataset.x_shape[0])
+    deepof.clustering.model_utils_new.resolve_model_configs(
+        common_cfg=common_cfg,
+        teacher_cfg=teacher_cfg,
+        contrastive_cfg=contrastive_cfg,
+        meta_info=meta_info,
+        model_name=model_name,
+        stored_window=full_window,
+    )
+    window_len = int(contrastive_cfg.contrastive_window)
     if not 1 <= window_len <= full_window:
         raise ValueError(
             f"contrastive_window={window_len} must be between 1 and the preprocessed window size ({full_window})."
@@ -2415,6 +2401,10 @@ def fit_contrastive(
         model.temperature = contrastive_cfg.temperature
         model.beta = contrastive_cfg.beta
         model.tau = contrastive_cfg.tau
+    # Materialize lazy parameters (CensNet) before wrapping in DDP so DDP registers all trainable weights
+    _build_lazy_parameters(model, (window_len, *train_loader.dataset.x_shape[1:]),
+                           (window_len, *train_loader.dataset.a_shape[1:]), device)
+    rebuild_spec["input_layout"] = unwrap_dp(model).input_layout  # a continued model keeps its own
     # DDP wrap (preferred)
     is_ddp = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_ddp else 0
@@ -2523,9 +2513,6 @@ def fit_contrastive(
         distill_head = DDP(distill_head, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
         if regression_head is not None:
             regression_head = DDP(regression_head, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
-    _build_lazy_parameters(model, (window_len, *train_loader.dataset.x_shape[1:]),
-                           (window_len, *train_loader.dataset.a_shape[1:]), device)
-    rebuild_spec["input_layout"] = unwrap_dp(model).input_layout  # a continued model keeps its own
     predictive_head = None
     if contrastive_cfg.predictive_weight > 0:
         with torch.no_grad():
@@ -2841,6 +2828,9 @@ def fit_VADE(
 
     data_path = os.path.join(common_cfg.output_path, "Datasets")
     n_batches_per_epoch = len(train_loader)
+    deepof.clustering.model_utils_new.resolve_model_configs(
+        common_cfg=common_cfg, teacher_cfg=teacher_cfg, contrastive_cfg=None, model_name="vade",
+    )
 
     # Create model and step function
     model = VaDEPT(

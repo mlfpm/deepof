@@ -1567,3 +1567,31 @@ def test_frame_aligned():
     assert deepof.utils.frame_aligned(frame, 6, 1) is frame  # one row per frame: unchanged
     with pytest.raises(ValueError):
         deepof.utils.frame_aligned(table, 7, 5)  # more windows than the video holds
+
+
+def test_filter_short_bouts():
+    """For boolean masks with min_bout_duration=None, average over True bouts only so long False gaps do not
+    inflate the threshold and wipe out normal cluster bouts; integer cluster IDs still average over all runs."""
+    # Two short True bouts (2 frames) and two longer True bouts (10 frames) separated by a 500-frame False gap:
+    # mean True bout = 6.0 (if False runs were included, mean would be >100 and wipe out all True bouts!)
+    mask = np.zeros(540, dtype=bool)
+    mask[5:7] = True       # length 2 (dropped)
+    mask[10:20] = True     # length 10 (kept)
+    mask[520:522] = True   # length 2 (dropped)
+    mask[525:535] = True   # length 10 (kept)
+    conf = np.ones(len(mask), dtype=float)
+    kept = deepof.utils.filter_short_bouts(mask, conf, np.ones(len(mask), dtype=bool), min_confidence=0.5, min_bout_duration=None)
+    assert kept[10:20].all() and kept[525:535].all()
+    assert not kept[5:7].any() and not kept[520:522].any()
+
+    # All-False boolean mask and empty array should not warn or crash
+    all_false = np.zeros(20, dtype=bool)
+    out_false = deepof.utils.filter_short_bouts(all_false, np.ones(20), np.ones(20, dtype=bool), min_bout_duration=None)
+    assert out_false.shape == (20,)
+    out_empty = deepof.utils.filter_short_bouts(np.array([], dtype=bool), np.array([]), np.array([], dtype=bool), min_bout_duration=None)
+    assert out_empty.size == 0
+
+    # Integer cluster assignments: average across all cluster runs (0 is a valid cluster ID)
+    labels = np.array([0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2])  # runs: 2, 4, 6 -> mean = 4.0
+    kept_int = deepof.utils.filter_short_bouts(labels, np.ones(len(labels)), np.ones(len(labels), dtype=bool), min_bout_duration=None)
+    assert not kept_int[:2].any() and kept_int[2:].all()

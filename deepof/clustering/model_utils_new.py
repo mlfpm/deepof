@@ -42,13 +42,13 @@ class CommonFitCfg:
 
     learning_rate: float = 1e-3
     # Core identity
-    model_name: str = "VaDE"
-    encoder_type: str = "recurrent"
+    model_name: str = "Contrastive"
+    encoder_type: str = "TCN"
 
     # Training loop
-    batch_size: int = 1024
-    latent_dim: int = 6
-    epochs: int = 10
+    batch_size: int = 256
+    latent_dim: int = 16
+    epochs: int = 40
     n_components: int = 10
 
     # Learning rate adjustments:
@@ -107,8 +107,8 @@ class CommonFitCfg:
 
 @dataclass
 class TurtleTeacherCfg:
-    # Teacher on/off + core
-    use_turtle_teacher: bool = False
+    # Teacher on/off + core (None: resolved per model by resolve_model_configs — True for Contrastive, False for VaDE/VQVAE)
+    use_turtle_teacher: Optional[bool] = None
     teacher_gamma: float = 8.0
     teacher_outer_steps: int = 500
     teacher_inner_steps: int = 100
@@ -149,8 +149,9 @@ class TurtleTeacherCfg:
     # frames (smaller than contrastive_window: targets about the centre, the rest of the view is context)
     regression_target_frames: Optional[int] = None
     # Regression kinematics view (get_graph_dataset(..., include_kinematics=True)): speed and acceleration per animal,
-    # mean of log1p(x / median) per segment of the centre window, segments_per_second segments per second of the window
-    include_kinematics_view: bool = False
+    # mean of log1p(x / median) per segment of the centre window, segments_per_second segments per second of the window.
+    # None: enabled automatically for regression teacher when kinematics are present in meta_info, False for TURTLE.
+    include_kinematics_view: Optional[bool] = None
     kinematics_segments_per_second: float = 3.0
     # Regression social view (only for per-animal datasets with social context, get_graph_dataset(per_animal=True)):
     # the social context nodes of the centre window, mean per segment (segments as for the kinematics view). Without
@@ -169,11 +170,10 @@ class TurtleTeacherCfg:
     # partners, so it can not tell their ids apart: id-ordered targets (the only order before 0.9.1) are partly
     # unpredictable. No effect with one partner.
     sort_social_partners: bool = True
-    # Width of a bottleneck between the backbone and the predicted views (None: the views are a linear map of the
-    # backbone, as before). With n, the views are predicted through Linear -> GELU -> Linear(n) -> Linear(views): the
-    # model has to find a common code of n dimensions for all views; embedding_per_video(embedding_space="bottleneck")
-    # clusters that code, "views" the views predicted from it.
-    regression_bottleneck_dim: Optional[int] = None
+    # Width of a bottleneck between the backbone and the predicted views (0 or False disables the bottleneck so views
+    # are a linear map of the backbone). Default 48 (finalized Nature Methods recipe): views are predicted through
+    # Linear -> GELU -> Linear(48) -> Linear(views); embedding_per_video(embedding_space="bottleneck") clusters that code.
+    regression_bottleneck_dim: Optional[int] = 48
     # Future targets: for every shift s (frames) all views of the window s frames later in the same video as extra
     # targets, named "<view>+<s>" (the last windows of a video keep their own). Asks the embedding for where the
     # behaviour is going, which its present targets do not contain.
@@ -198,11 +198,12 @@ class TurtleTeacherCfg:
     # of lambda_regression, so only the ratios matter. None: all views weigh the same
     regression_view_weights: Optional[Dict[str, float]] = None
 
-    # Views
+    # Views (None: resolved by resolve_model_configs — for regression teacher: edges=True, angles/kinematics when
+    # present in meta_info, nodes=False unless no other view is active; for TURTLE: nodes=True, others=False)
     include_latent_view: bool = True
-    include_edges_view: bool = False
-    include_nodes_view: bool = True
-    include_angles_view: bool = False
+    include_edges_view: Optional[bool] = None
+    include_nodes_view: Optional[bool] = None
+    include_angles_view: Optional[bool] = None
     include_occlusion_view: bool = False  # per-body-part missingness fraction in window (needs include_imputation_mask=True)
     pca_nodes_dim: int = 32
     pca_edges_dim: int = 32
@@ -264,7 +265,7 @@ class VaDECfg:
 
 @dataclass
 class ContrastiveCfg:
-    temperature: float = 0.1
+    temperature: float = 0.2
     # Temperature schedule (nce loss): None keeps the temperature constant; otherwise it moves from temperature to
     # temperature_end: "ramp" (cosine, in sync with the decay of the time-shifted hard negatives: 5% to 45% of
     # training, then held), "linear" (over the whole training) or "cycle" (cosine oscillation between both values,
@@ -274,10 +275,12 @@ class ContrastiveCfg:
     temperature_schedule: str = "ramp"
     temperature_cycle_epochs: int = 10
     contrastive_similarity_function: str = "cosine"
-    contrastive_loss_function: str = "nce"
+    contrastive_loss_function: str = "softclt"
     beta: float = 0.1
     tau: float = 0.1        
-    contrastive_window: int = 12  # frames per contrastive view, cut from the preprocessed window
+    # Frames per contrastive view, cut from the preprocessed window (None: resolved to round(1.0 * fps) from
+    # meta_info["frame_rate"], capped to the stored window length, fallback 12 when frame_rate is unavailable).
+    contrastive_window: Optional[int] = None
     aug_min_shift: int = 1
     aug_max_shift: int = 3
     aug_p_shift: float = 0.4
@@ -331,8 +334,8 @@ class ContrastiveCfg:
     slow_dim: int = 0
     slow_stride: int = 8
     # Weight of the contrastive loss itself (0: off, e.g. to train with the predictive loss and / or the regression
-    # teacher only; the time-shifted view is still computed unless shift_view_mode="off")
-    contrastive_weight: float = 1.0
+    # teacher only; the time-shifted view is still computed unless shift_view_mode="off"). Default 2.0 (SoftCLT recipe).
+    contrastive_weight: float = 2.0
     proto_space: str = "backbone"
     proto_clusters: Tuple[int, ...] = (25, 50, 100)
     proto_warmup_epochs: int = 5
@@ -382,13 +385,15 @@ class ContrastiveCfg:
     vicreg_eps: float = 1e-4
 
     # Shared bottleneck / lagged-window SSL options (2026-12-04: vamp2, softclt, lejepa)
-    # loss_space: "projection" (ContrastivePT projection head, default) or "bottleneck" (the code of
-    # BottleneckRegressionHead, requiring regression_bottleneck_dim > 0 so the SSL loss and regression teacher shape
-    # the exact same embedding space)
-    loss_space: str = "projection"
+    # loss_space: "bottleneck" (the code of BottleneckRegressionHead, requiring regression_bottleneck_dim > 0 so the
+    # SSL loss and regression teacher shape the exact same embedding space) or "projection" (ContrastivePT projection
+    # head). None (default): resolved by resolve_model_configs to "bottleneck" when regression_bottleneck_dim > 0 with
+    # the regression teacher, else "projection".
+    loss_space: Optional[str] = None
     # Lag in frames for the time-shifted third view fetched via BatchDictDataset.later_sample (0: in-window shift as
-    # before; > 0: window temporal_lag_frames later in the same video, e.g. 15 or 30 frames for non-overlapping VAMP-2)
-    temporal_lag_frames: int = 0
+    # before; > 0: window temporal_lag_frames later in the same video). None (default): resolved by resolve_model_configs
+    # to round(0.5 * fps) for softclt when meta_info["frame_rate"] is available, else 0.
+    temporal_lag_frames: Optional[int] = None
     vamp2_eps: float = 1e-2
     softclt_topk: int = 5
     softclt_inst_alpha: float = 0.5
@@ -397,6 +402,114 @@ class ContrastiveCfg:
     lejepa_slices: int = 256
     lejepa_knots: int = 17
     lejepa_t_max: float = 3.0
+
+
+def _stored_window_len(meta_info: Optional[dict], preprocessed_object: Optional[tuple] = None) -> Optional[int]:
+    """Infer the stored window length in frames from meta_info or preprocessed_object, if available."""
+    if meta_info:
+        shape_train = meta_info.get("shape_train")
+        if isinstance(shape_train, (tuple, list)) and shape_train:
+            first_shape = shape_train[0]
+            if isinstance(first_shape, (tuple, list)) and len(first_shape) >= 2 and int(first_shape[1]) > 0:
+                return int(first_shape[1])
+    if isinstance(preprocessed_object, (tuple, list)) and preprocessed_object and isinstance(preprocessed_object[0], Mapping):
+        train = preprocessed_object[0]
+        if len(train) > 0:
+            try:
+                first = get_dt(train, next(iter(train.keys())))
+                if isinstance(first, (tuple, list)) and len(first) > 0 and getattr(first[0], "ndim", 0) >= 2:
+                    return int(first[0].shape[1])
+            except Exception:
+                pass
+    return None
+
+
+def resolve_model_configs(
+    common_cfg: Optional[CommonFitCfg],
+    teacher_cfg: Optional[TurtleTeacherCfg],
+    contrastive_cfg: Optional[ContrastiveCfg],
+    meta_info: Optional[dict] = None,
+    preprocessed_object: Optional[tuple] = None,
+    continue_training: Union[bool, str] = False,
+    model_name: Optional[str] = None,
+    stored_window: Optional[int] = None,
+) -> None:
+    """Resolve model- and data-dependent None sentinels on the config dataclasses in place.
+
+    This is the single place where model defaults that depend on model_name or meta_info (frame rate, available
+    views, stored window length) are finalized, so train_deepof_model, train_deepof_model_base, fit_* and
+    Coordinates.deep_unsupervised_embedding stay consistent without duplicating defaults.
+    """
+    resolved_model = (
+        str(model_name).lower()
+        if model_name is not None
+        else (str(common_cfg.model_name).lower() if common_cfg is not None else None)
+    )
+    loading_pretrained = (
+        not continue_training
+        and common_cfg is not None
+        and isinstance(common_cfg.pretrained, str)
+        and bool(common_cfg.pretrained)
+        and os.path.exists(common_cfg.pretrained)
+    )
+
+    if teacher_cfg is not None:
+        if teacher_cfg.use_turtle_teacher is None:
+            teacher_cfg.use_turtle_teacher = (resolved_model == "contrastive") and (not loading_pretrained)
+        if teacher_cfg.teacher_mode is None:
+            teacher_cfg.teacher_mode = "regression" if resolved_model == "contrastive" else "turtle"
+        if teacher_cfg.regression_bottleneck_dim is False or teacher_cfg.regression_bottleneck_dim == 0:
+            teacher_cfg.regression_bottleneck_dim = None
+        if str(teacher_cfg.teacher_mode).lower() == "regression":
+            if teacher_cfg.include_edges_view is None:
+                teacher_cfg.include_edges_view = True
+            if teacher_cfg.include_angles_view is None:
+                teacher_cfg.include_angles_view = bool(meta_info and meta_info.get("angle_columns"))
+            if teacher_cfg.include_kinematics_view is None:
+                teacher_cfg.include_kinematics_view = bool(meta_info and meta_info.get("kinematics_columns"))
+            if teacher_cfg.include_nodes_view is None:
+                teacher_cfg.include_nodes_view = not (
+                    teacher_cfg.include_edges_view
+                    or teacher_cfg.include_angles_view
+                    or teacher_cfg.include_kinematics_view
+                )
+        else:
+            if teacher_cfg.include_edges_view is None:
+                teacher_cfg.include_edges_view = False
+            if teacher_cfg.include_angles_view is None:
+                teacher_cfg.include_angles_view = False
+            if teacher_cfg.include_kinematics_view is None:
+                teacher_cfg.include_kinematics_view = False
+            if teacher_cfg.include_nodes_view is None:
+                teacher_cfg.include_nodes_view = True
+
+    if contrastive_cfg is not None and resolved_model == "contrastive":
+        has_bn = bool(
+            teacher_cfg is not None
+            and teacher_cfg.use_turtle_teacher
+            and str(teacher_cfg.teacher_mode).lower() == "regression"
+            and teacher_cfg.regression_bottleneck_dim is not None
+            and not isinstance(teacher_cfg.regression_bottleneck_dim, bool)
+            and teacher_cfg.regression_bottleneck_dim > 0
+        )
+        if contrastive_cfg.loss_space is None:
+            contrastive_cfg.loss_space = "bottleneck" if has_bn else "projection"
+        if contrastive_cfg.contrastive_window is None:
+            stored_win = stored_window if stored_window is not None else _stored_window_len(meta_info, preprocessed_object)
+            if meta_info and meta_info.get("frame_rate"):
+                win = max(1, int(round(float(meta_info["frame_rate"]))))
+                contrastive_cfg.contrastive_window = min(win, int(stored_win)) if stored_win else win
+            else:
+                contrastive_cfg.contrastive_window = min(12, int(stored_win)) if stored_win else 12
+        if contrastive_cfg.temporal_lag_frames is None:
+            if (
+                str(contrastive_cfg.contrastive_loss_function).lower() == "softclt"
+                and meta_info
+                and meta_info.get("frame_rate")
+            ):
+                contrastive_cfg.temporal_lag_frames = max(1, int(round(0.5 * float(meta_info["frame_rate"]))))
+            else:
+                contrastive_cfg.temporal_lag_frames = 0
 
 
 
@@ -646,6 +759,19 @@ def check_model_inputs(
     if (not continue_training and common_cfg is not None and common_cfg.pretrained is not None
             and os.path.exists(common_cfg.pretrained)):
         return
+
+    # Validate against resolved copies so direct callers passing raw config dataclasses (with None sentinels) work
+    # identically to train_deepof_model without mutating caller objects.
+    teacher_cfg = copy.copy(teacher_cfg) if teacher_cfg is not None else None
+    contrastive_cfg = copy.copy(contrastive_cfg) if contrastive_cfg is not None else None
+    resolve_model_configs(
+        common_cfg=common_cfg,
+        teacher_cfg=teacher_cfg,
+        contrastive_cfg=contrastive_cfg,
+        meta_info=meta_info,
+        preprocessed_object=preprocessed_object,
+        continue_training=continue_training,
+    )
 
     errors = []
 
@@ -1018,6 +1144,10 @@ def embedding_per_video(
     social_share: Optional[float] = None,
     embedding_space: Optional[str] = None,
     view_weights: Optional[Dict[str, float]] = None,
+    n_consensus_seeds: int = 10,
+    consensus_min_support: float = 0.5,
+    consensus_max_atoms: int = 8000,
+    consensus_animals: Optional[Union[str, Tuple[str, ...], list]] = None,
 ):  # pragma: no cover
     """Use a previously trained model to produce embeddings and soft_counts per experiment in table_dict format.
 
@@ -1025,21 +1155,37 @@ def embedding_per_video(
         coordinates (coordinates): deepof.Coordinates object for the project at hand.
         to_preprocess (table_dict): dictionary with (merged) features to process.
         model (nn.Module): trained deepof unsupervised model (VaDE, VQVAE or contrastive) to run inference with.
-        metainfo (dict): meta_nfo dictionary containing information regarding dataset preprocessing.
+        meta_info (dict): meta_info dictionary containing information regarding dataset preprocessing.
         supervised_annotations (table_dict): table dict with supervised annotations per experiment.
         pretrained (bool): whether to use the specified pretrained model to recluster the data.
         scale (str): The type of scaler to use within animals. Defaults to 'standard', but can be changed to 'minmax', 'robust', or False. Use the same that was used when training the original model.
         animal_id (str): if more than one animal is present, provide the ID(s) of the animal(s) to include.
         global_scaler (Any): trained global scaler produced when processing the original dataset.
-        softcounts_extraction_method (str): Method used for softcounts extraction, can be None, "gmm", "bace" (MSM microstates merged by the similarity of their transitions, see deepof.post_hoc._bace_groups), "modularity" / "pcca_counts" (experimental groupings on the observed transition counts, see deepof.post_hoc._regroup_macrostates), "msm" (MSM-PCCA: metastable states), "kmeans" (geometric states: k-means on the MSM microstates, with the same kinetic decoding), "combined" (MSM-PCCA, then oversized states are split geometrically, see split_factor) or "msm_chaos" (deprecated: MSM-PCCA plus separate GMM clusters for samples with high tracking uncertainty, formerly "combined"). If None, decoder of model is used. If model has no decoder, "bace" is used as a default (until 2026-11: "msm").
+        softcounts_extraction_method (str): Method used for softcounts extraction for contrastive models: None (uses
+            model decoder for VaDE/VQVAE, or "modularity" for contrastive models), "modularity" (default: microstates
+            merged greedily by observed transition modularity + Viterbi decoding, M_gates=1, states_per_gate=30),
+            "consensus" (optional multi-seed consensus modularity via deepof.post_hoc.get_contrastive_soft_counts_consensus:
+            runs n_consensus_seeds modularity fits, eliminates unsupported orphan states, applies post-consensus Viterbi,
+            and supports automatic K* = median(max_q) when states_per_gate is None or "auto"), "bace", "kmeans",
+            "msm" (MSM-PCCA), "combined" (PCCA with oversized state split), "pcca_counts", "gmm", or "msm_chaos" (deprecated).
+        states_per_gate (int, list, or "auto"/None): Number of clusters per gate (default 30 with M_gates=1). With
+            softcounts_extraction_method="consensus", pass None or "auto" to select K* = median(max_q) automatically.
         split_factor (float): Only for "combined": states holding more than split_factor / states_per_gate of the samples are split into round(share * states_per_gate) sub-states, so the number of clusters can grow. Defaults to 3.
-        distance_bp (str): The mosue bodypart that will be used for distance binning during softcounts extraction. Only relevant for experiments with 2+ mice that use a not-none softcounts_extraction_method.
+        embedding_gates (str): Body part used for distance binning when M_gates > 1 (default M_gates=1 uses no gates).
         samples_max (int): Maximum number of frames embedded per video; longer videos are cut at this number of frames. None (default) embeds all frames.
         embedding_path (str): Very large projects: folder for the embedding tables of the model (one DuckDB file per video, <embedding_path>/<video>/database.duckdb), e.g. in the model's folder, so that the embeddings of several models can coexist and deleting the folder frees the space. None (default): the project's Tables folder.
         table_suffix (str): Appended to the names of the soft count tables saved in the project (see soft_counts_from_embeddings), so that readouts of several models can run in parallel.
-        embedding_space (str): Contrastive models trained with the regression teacher: "views" returns and clusters the embedding in the view space (project_to_views: the predictions of the regression head, every view with about the same weight, columns not standardized in the clustering), "backbone" the backbone output (columns standardized), "bottleneck" the code of a regression bottleneck (models trained with regression_bottleneck_dim; columns not standardized). None (default): "views" for per-animal models with social context (CalMS21: clearly better clusters), "backbone" for all others (paired models have no social view and lose the interactions in the view space; single-animal models are untested). Models without a stored regression head use the backbone (one info line).
+        embedding_space (str): Contrastive models trained with the regression teacher: "bottleneck" (default whenever the
+            checkpoint has a regression bottleneck, unnormalized), "views" (predicted regression views, columns not
+            standardized), or "backbone" (backbone output, columns standardized). None (default) selects "bottleneck"
+            when available, else "views" for per-animal social models, else "backbone".
         view_weights (dict): Only for embedding_space="views": {view: weight} on the squared distances of single views (e.g. {"social": 2.0}), missing views weigh 1; the views of a model are in model.view_projection["layout"].
-        social_share (float): Only for embedding_space="backbone" and per-animal models with social context: share (between 0 and 1) of the social part of the embedding in the distances used for clustering. None (default): every embedding column counts equally, i.e. the share is social_dim / number of columns. The saved embeddings are not changed, see soft_counts_from_embeddings to recluster with another share.
+        social_share (float): Only for embedding_space="backbone" and per-animal models with social context: share (between 0 and 1) of the social part of the embedding in the distances used for clustering.
+        n_consensus_seeds (int): Only for softcounts_extraction_method="consensus": number of readout seeds to combine (default 10).
+        consensus_min_support (float): Only for softcounts_extraction_method="consensus": minimum fraction of seeds supporting each consensus state (default 0.5).
+        consensus_max_atoms (int): Only for softcounts_extraction_method="consensus": max label-tuple atoms for exact UPGMA linkage (default 8000).
+        consensus_animals (str or sequence of str): Only for per-animal datasets with softcounts_extraction_method="consensus":
+            optional focal animal ID(s) to cluster (e.g. "B"), while returning embeddings for all animals.
 
     Returns:
         embeddings (table_dict): embeddings per experiment.
@@ -1048,7 +1194,7 @@ def embedding_per_video(
     """
 
     extract_pair = _extract_pair_to_gate_key(coordinates, extract_pair)
-    methods = {"gmm", "bace", "msm", "kmeans", "combined", "msm_chaos", "modularity", "pcca_counts"}
+    methods = {"gmm", "bace", "msm", "kmeans", "combined", "msm_chaos", "modularity", "pcca_counts", "consensus"}
     if softcounts_extraction_method is not None and softcounts_extraction_method not in methods: # pragma: no cover
         raise ValueError(f"\"softcounts_extraction_method\" needs to be None or one of {sorted(methods)}!")
     if softcounts_extraction_method == "msm_chaos":
@@ -1126,7 +1272,13 @@ def embedding_per_video(
             dict_to_preprocess = sources[animal].filter_videos([key])
             #preload datatable in case it is not already, as this will only contain a single table and hence avoid double loading in get_graph_dataset
             dict_to_preprocess[key]=get_dt(dict_to_preprocess,key)
-            if dict_to_preprocess[key].isna().all().all():
+            _coord_cols = [
+                c for c in dict_to_preprocess[key].columns
+                if isinstance(c, tuple) and len(c) == 2 and c[1] in ("x", "y")
+            ]
+            if dict_to_preprocess[key].isna().all().all() or (
+                _coord_cols and dict_to_preprocess[key][_coord_cols].isna().all().all()
+            ):
                 keys_to_drop.append(out_key)
                 continue
 
@@ -1152,8 +1304,11 @@ def embedding_per_video(
                     mouse_size_normalization=meta_info.get('mouse_size_normalization', False),
                     # centering and window alignment as in training (meta_info of older versions: neither)
                     center=meta_info.get('center', False),
-                    align=meta_info.get('align'),
+                    align=meta_info.get('align') or False,
                     align_per_window=meta_info.get('align_per_window', False),
+                    include_angles=False,
+                    include_kinematics=False,
+                    per_animal=False,
                     # windows of this single video are loaded completely below anyway; saving them (very large
                     # projects) would only write them to disk and replace the training windows (table "preprocessed")
                     return_as_paths=False,
@@ -1291,6 +1446,10 @@ def embedding_per_video(
             social_share=social_share,
             social_dim=social_dim,
             standardize=projection is None,
+            n_consensus_seeds=n_consensus_seeds,
+            consensus_min_support=consensus_min_support,
+            consensus_max_atoms=consensus_max_atoms,
+            consensus_animals=consensus_animals,
         )
     else:
         soft_counts=deepof.data.TableDict(
@@ -1326,9 +1485,17 @@ def split_per_animal(coordinates: coordinates, tables: table_dict) -> Dict[str, 
         )
         for animal, entries in out.items()
     }
-    for table_dict in split.values():
+    votes_all = getattr(tables, "_consensus_votes", None)
+    consensus_info = getattr(tables, "_consensus_info", None)
+    for animal, table_dict in split.items():
         table_dict._view_space = getattr(tables, "_view_space", False)
         table_dict._window_size = getattr(tables, "_window_size", None)
+        if votes_all is not None:
+            table_dict._consensus_votes = {
+                k: votes_all[f"{k}{sep}{animal}"] for k in table_dict.keys() if f"{k}{sep}{animal}" in votes_all
+            }
+        if consensus_info is not None:
+            table_dict._consensus_info = dict(consensus_info)
     return split
 
 
@@ -1378,7 +1545,7 @@ def soft_counts_from_embeddings(
     animal_id: str = None,
     extract_pair: Any = None,
     embedding_gates: str = "Center",
-    states_per_gate: Union[int, list] = 30,
+    states_per_gate: Optional[Union[int, str, list]] = 30,
     quality_threshold: float = 0.75,
     frac_bps_below: float = 0.5,
     M_gates: int = 1,
@@ -1393,6 +1560,10 @@ def soft_counts_from_embeddings(
     social_share: Optional[float] = None,
     social_dim: int = 0,
     standardize: Optional[bool] = None,
+    n_consensus_seeds: int = 10,
+    consensus_min_support: float = 0.5,
+    consensus_max_atoms: int = 8000,
+    consensus_animals: Optional[Union[str, Tuple[str, ...], list]] = None,
 ):  # pragma: no cover
     """Soft counts of existing embeddings (the clustering part of embedding_per_video, see there for the arguments), e.g.
     to recluster without embedding again. window_size is the model's window size; extract_pair as in
@@ -1400,12 +1571,43 @@ def soft_counts_from_embeddings(
     appended to the names of the soft count tables saved in the project (very large projects), so that parallel runs
     on the same project do not overwrite each other's tables.
 
+    Defaults use modularity clustering without distance gates (M_gates=1, states_per_gate=30, decode_method="viterbi_macro",
+    decode_sticky=0.15, decode_emit_tau=0.25, temporal_smooth_win=5). Set softcounts_extraction_method="consensus" for
+    multi-seed consensus modularity (with states_per_gate=None/"auto" for automatic K* = median(max_q), and optional
+    consensus_animals=["B"] to cluster only focal animals in per-animal datasets).
+
     Per-animal models: embeddings can be the {animal: table_dict} returned by embedding_per_video (clustered together,
     returned as {animal: table_dict} again). social_share (with social_dim=model.social_dim) sets the share of the
     social part of the embedding (its last social_dim columns) in the clustering distances, see embedding_per_video."""
     by_animal = not isinstance(embeddings, deepof.data.TableDict)
     if by_animal:
+        if consensus_animals is not None and softcounts_extraction_method == "consensus":
+            keep = [consensus_animals] if isinstance(consensus_animals, str) else list(consensus_animals)
+            missing = [a for a in keep if a not in embeddings]
+            if missing:
+                raise ValueError(f"consensus_animals {missing} not found in embeddings keys {list(embeddings.keys())}")
+            embeddings = {a: embeddings[a] for a in keep}
         embeddings = pool_per_animal(embeddings)
+    elif consensus_animals is not None and softcounts_extraction_method == "consensus":
+        keep = {consensus_animals} if isinstance(consensus_animals, str) else set(consensus_animals)
+        sep = deepof.data.PER_ANIMAL_SEP
+        filtered = {
+            k: dict.__getitem__(embeddings, k)
+            for k in embeddings.keys()
+            if sep in k and k.rsplit(sep, 1)[1] in keep
+        }
+        if not filtered:
+            raise ValueError(f"No keys matching consensus_animals={sorted(keep)!r} found in embeddings.")
+        conds = getattr(embeddings, "_exp_conditions", None)
+        new_emb = deepof.data.TableDict(
+            filtered,
+            typ=embeddings._type,
+            table_path=embeddings._table_path,
+            exp_conditions=None if conds is None else {k: conds[k] for k in filtered if k in conds},
+        )
+        new_emb._view_space = getattr(embeddings, "_view_space", False)
+        new_emb._window_size = getattr(embeddings, "_window_size", None)
+        embeddings = new_emb
     # Embeddings in the view space (embedding_per_video, embedding_space="views") keep the scale of their columns;
     # standardize=None follows the embeddings, True / False sets it
     if standardize is None:
@@ -1493,6 +1695,30 @@ def soft_counts_from_embeddings(
                 soft_counts_chaos_dict=soft_counts_chaos_dict,
                 supervised_chaos=supervised_chaos,
                 window_size=window_size)
+    elif softcounts_extraction_method == "consensus":
+
+        soft_counts_dict = deepof.post_hoc.get_contrastive_soft_counts_consensus(
+            coordinates=coordinates,
+            embeddings=embeddings,
+            window_size=window_size,
+            animal_ids=animal_id,
+            supervised_annotations=supervised_annotations,
+            embedding_gates=embedding_gates,
+            N_clusters_per_gate=states_per_gate,
+            n_consensus_seeds=n_consensus_seeds,
+            n_micro=n_micro,
+            lagtime=lagtime,
+            decode_method=decode_method,
+            decode_sticky=decode_sticky,
+            decode_emit_tau=decode_emit_tau,
+            temporal_smooth_win=temporal_smooth_win,
+            max_atoms=consensus_max_atoms,
+            min_support=consensus_min_support,
+            consensus_decode_sticky=decode_sticky,
+            table_suffix=table_suffix,
+            column_weights=column_weights,
+            standardize=standardize,
+        )
     else: # pragma: no cover
         raise ValueError(f"Unknown softcounts_extraction_method {softcounts_extraction_method!r}.")
 

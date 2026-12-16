@@ -364,6 +364,7 @@ def extract_latents(model: nn.Module, dataset: BatchDictDataset, device: torch.d
         persistent_workers=(num_workers > 0),
         block_shuffle=False,
         permute_within_block=False,
+        ddp_shard=False,
     )
     """
         Extracts latent mean vectors using the model encoder.
@@ -574,6 +575,7 @@ def fit_nodes_pca(
         persistent_workers=(num_workers > 0),
         block_shuffle=False,
         permute_within_block=False,
+        ddp_shard=False,
     )
 
     ipca_pos = IncrementalPCA(n_components=n_components_pos)
@@ -622,6 +624,7 @@ def fit_nodes_pca(
         persistent_workers=(num_workers > 0),
         block_shuffle=False,
         permute_within_block=False,
+        ddp_shard=False,
     )
 
     feats_pos, feats_spd = [], []
@@ -682,6 +685,7 @@ def fit_angles_pca(
         pin_memory=False, block_shuffle=False, permute_within_block=False,
         prefetch_factor=0 if num_workers == 0 else 2,
         persistent_workers=(num_workers > 0),
+        ddp_shard=False,
     )
     for batch in loader:
         # Expected: (x, a, ang, vid) when return_angles=True
@@ -701,6 +705,7 @@ def fit_angles_pca(
         pin_memory=False, block_shuffle=False, permute_within_block=False,
         prefetch_factor=0 if num_workers == 0 else 2,
         persistent_workers=(num_workers > 0),
+        ddp_shard=False,
     )
     for batch in loader:
         ang = batch[2]
@@ -751,6 +756,7 @@ def extract_pca_edges_view(dataset: BatchDictDataset,
         persistent_workers=(num_workers > 0),
         block_shuffle=False,
         permute_within_block=False,
+        ddp_shard=False,
     )
 
     ipca = IncrementalPCA(n_components=n_components)
@@ -780,6 +786,7 @@ def extract_pca_edges_view(dataset: BatchDictDataset,
         persistent_workers=(num_workers > 0),
         block_shuffle=False,
         permute_within_block=False,
+        ddp_shard=False,
     )
     feats = []
     for batch in loader:
@@ -797,7 +804,7 @@ def _ordered_loader(dataset: BatchDictDataset, batch_size: int):
     """All samples of a dataset in order (no shuffling), for transforming them with fitted PCAs."""
     return dataset.make_loader(batch_size=batch_size, shuffle=False, num_workers=0, drop_last=False,
                                iterable_for_h5=True, pin_memory=False, prefetch_factor=0, persistent_workers=False,
-                               block_shuffle=False, permute_within_block=False)
+                               block_shuffle=False, permute_within_block=False, ddp_shard=False)
 
 
 @torch.no_grad()
