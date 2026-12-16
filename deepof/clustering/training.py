@@ -5,7 +5,6 @@ Training functionality for all models
 # encoding: utf-8
 # module deepof
 
-from contextlib import contextmanager
 from typing import Any, NewType, Tuple, Dict, Optional, List, Callable, Union
 from types import SimpleNamespace
 from dataclasses import dataclass, asdict, fields
@@ -567,8 +566,6 @@ def step_contrastive_distill(
     use_shift_view = (loss_fn in ("nce", "vamp2", "softclt", "lejepa")) and (shift_view_mode != "off" or use_later_view)
     x_aug_shift, a_aug_shift, shift_third = None, None, None
     valid_shift, later_idx_t = None, None
-    neg_aug = (loss_fn == "nce") and (shift_view_mode == "neg_aug") and (not use_later_view)
-    is_shift = None  # "neg_aug": per sample, True = time-shifted window, False = negative augmentation
     if use_shift_view:
         if use_later_view:
             x_third, valid_shift, later_idx_t = _fetch_later_windows(
@@ -577,25 +574,9 @@ def step_contrastive_distill(
             a_third = a_full
             s_min, s_max, s_p = contrastive_cfg.aug_min_shift, contrastive_cfg.aug_max_shift, contrastive_cfg.aug_p_shift
         else:
-            # "neg_aug": part of the samples get a negative augmentation of the same (unshifted) window instead of a
-            # time-shifted one; it gets the same regular augmentations as the positives, so their artefacts cannot tell it
-            # apart
             x_third = x_full
             a_third = a_full
-            if neg_aug:
-                is_shift = torch.rand(x_full.shape[0], device=device) < float(contrastive_cfg.neg_aug_shift_fraction)
-                if not is_shift.all():
-                    x_third = x_full.clone()
-                    x_third[~is_shift] = _negative_augmentation(
-                        x_full[~is_shift], window_len, ctx.animal_nodes,
-                        types=tuple(contrastive_cfg.neg_aug_types),
-                        offset=tuple(contrastive_cfg.neg_aug_offset),
-                        rotation=tuple(contrastive_cfg.neg_aug_rotation),
-                        block_len=tuple(contrastive_cfg.neg_aug_block_len),
-                        edge_index=edge_index,
-                        plot=False,
-                    )
-            s_min, s_max, s_p = neg_min_shift, neg_max_shift, (is_shift.float() if neg_aug else 1.0)
+            s_min, s_max, s_p = neg_min_shift, neg_max_shift, 1.0
         x_aug_shift, a_aug_shift, shift_third = _make_augmented_view(
             x_third, a_third, edge_index, window_len, rot_precomp, return_shift=True,
             min_shift = s_min,
@@ -646,17 +627,7 @@ def step_contrastive_distill(
             z_view2 = model(x_aug2, a_aug2)
     else:
         z_view2 = z_view1
-    if use_shift_view and neg_aug and not bool(is_shift.all()):
-        # A batch of only unrealistic windows: with its own batch statistics, the batch as a whole could be told apart
-        # from the positives without looking at single windows (and it would shift the running statistics used at
-        # inference), so it is normalized with the running statistics of the real windows instead. Only real
-        # time-shifted windows (neg_aug_shift_fraction=1.0): batch statistics as in "schedule"
-        with _batchnorm_eval(model):
-            if use_bottleneck_loss:
-                z_view3, backbone3 = model(x_aug_shift, a_aug_shift, return_backbone=True)
-            else:
-                z_view3 = model(x_aug_shift, a_aug_shift)
-    elif use_shift_view:
+    if use_shift_view:
         if use_bottleneck_loss:
             z_view3, backbone3 = model(x_aug_shift, a_aug_shift, return_backbone=True)
         else:
@@ -711,14 +682,7 @@ def step_contrastive_distill(
 
     shift1 = torch.chunk(shift_twice, chunks=2, dim=0)[0]
     shift_weights = None
-    if neg_aug and z_view3 is not None:
-        # Mixed hard negatives: time-shifted windows with a decaying weight, negative augmentations with a constant one
-        shift_w = _shift_negative_weight(ctx.epoch, ctx.num_epochs, float(contrastive_cfg.neg_aug_shift_floor),
-                                         float(contrastive_cfg.neg_aug_shift_start),
-                                         tuple(contrastive_cfg.neg_aug_decay))
-        weighting_level = 1.0  # > 0: hard negative, weighted per sample with shift_weights
-        shift_weights = torch.where(is_shift, shift_w, float(contrastive_cfg.neg_aug_weight)).to(z_view3.dtype)
-    elif shift_view_mode == "off" or shift_third is None:
+    if shift_view_mode == "off" or shift_third is None:
         weighting_level = 0.0
     elif shift_view_mode == "soft_positive":
         # Soft positive, weight decays with the frame distance between the anchor (view 1) and the shifted view
@@ -870,9 +834,7 @@ def step_contrastive_distill(
     pred_loss, pred_acc = None, None
     if predictive_head is not None:
         offset = (shift_third - torch.chunk(shift_twice, chunks=2, dim=0)[0]).float()
-        valid = offset != 0  # clipped at the window edges, or "neg_aug" samples without a shift
-        if is_shift is not None:
-            valid = valid & is_shift
+        valid = offset != 0  # clipped at the window edges
         pred = predictive_head(backbone1.float(), offset / window_len)
         pred_loss, pred_acc = predictive_nce(pred, z_view1, z_view2, z_view3, valid, temperature)
         pred_loss = ctx.predictive_weight * pred_loss
@@ -1277,16 +1239,6 @@ def train_deepof_model(
     aug_neg_max_shift: Optional[int] = None,
     shift_view_mode: Optional[str] = None,
     soft_temporal_tau: Optional[float] = None,
-    # Negative augmentations (shift_view_mode="neg_aug"), see ContrastiveCfg
-    neg_aug_weight: Optional[float] = None,
-    neg_aug_shift_fraction: Optional[float] = None,
-    neg_aug_shift_floor: Optional[float] = None,
-    neg_aug_shift_start: Optional[float] = None,
-    neg_aug_decay: Optional[Tuple[float, float]] = None,
-    neg_aug_types: Optional[Tuple[str, ...]] = None,
-    neg_aug_offset: Optional[Tuple[int, int]] = None,
-    neg_aug_rotation: Optional[Tuple[float, float]] = None,
-    neg_aug_block_len: Optional[Tuple[int, int]] = None,
     # Prototype loss (PCL), see ContrastiveCfg
     proto_weight: Optional[float] = None,
     proto_space: Optional[str] = None,
@@ -1326,7 +1278,17 @@ def train_deepof_model(
     random_seed: Optional[int] = None,
 
 ) -> Tuple[nn.Module, nn.Module, Optional[nn.Module]]:
-    
+    """Train a DeepOF unsupervised model (Contrastive, VaDE, or VQVAE).
+
+    All arguments left as ``None`` inherit their defaults from the config dataclasses in
+    ``deepof.clustering.model_utils_new`` (``CommonFitCfg``, ``TurtleTeacherCfg``, ``VaDECfg``,
+    ``ContrastiveCfg``) resolved via ``resolve_model_configs``. By default, ``model_name="Contrastive"``
+    uses a TCN encoder with Target-Guided SoftCLT (``contrastive_loss_function="softclt"``,
+    ``contrastive_weight=2.0``, ``temperature=0.2``, ``loss_space="bottleneck"``) and an equal-weight
+    multi-view regression teacher with a 48-D shared bottleneck. Experimental paper-ablation options
+    (``vamp2`` / ``lejepa`` losses, ``include_occlusion_view``, ``zero_mask_imputed``, ``slow_dim``)
+    remain available as explicit opt-in arguments and are disabled by default.
+    """
     # Arguments left as None take the defaults of the config dataclasses (CommonFitCfg, TurtleTeacherCfg,
     # VaDECfg, ContrastiveCfg), so defaults are defined in one place only.
     def _lower(v):
@@ -1500,16 +1462,6 @@ def train_deepof_model(
         aug_neg_max_shift=aug_neg_max_shift,
         shift_view_mode=_lower(shift_view_mode),
         soft_temporal_tau=soft_temporal_tau,
-        neg_aug_weight=neg_aug_weight,
-        neg_aug_shift_fraction=neg_aug_shift_fraction,
-        neg_aug_shift_floor=neg_aug_shift_floor,
-        neg_aug_shift_start=neg_aug_shift_start,
-        neg_aug_decay=None if neg_aug_decay is None else tuple(neg_aug_decay),
-        neg_aug_types=(None if neg_aug_types is None else tuple(
-            str(t).lower() for t in ([neg_aug_types] if isinstance(neg_aug_types, str) else neg_aug_types))),
-        neg_aug_offset=neg_aug_offset,
-        neg_aug_rotation=neg_aug_rotation,
-        neg_aug_block_len=neg_aug_block_len,
         proto_weight=proto_weight,
         proto_space=_lower(proto_space),
         predictive_weight=predictive_weight,
@@ -1664,7 +1616,7 @@ def train_deepof_model_base(
     # ----------------------------------------------------
     # Prepare device and data
     # ----------------------------------------------------
-    model_name = common_cfg.model_name.lower() # Name defaults to "vade"
+    model_name = common_cfg.model_name.lower()  # Name defaults to "contrastive"
     if device is None:
         if torch.cuda.is_available(): # pragma: no cover
             if is_ddp:
@@ -2315,14 +2267,12 @@ def fit_contrastive(
             f"aug_max_shift={contrastive_cfg.aug_max_shift} exceeds the room left by the preprocessed window "
             f"(({full_window} - {window_len}) // 2 = {max_room}); positive shifts will be clipped at the window edges."
         )
-    neg_aug = contrastive_cfg.shift_view_mode == "neg_aug"
-    no_shift_neg =neg_aug and contrastive_cfg.neg_aug_shift_fraction == 0  # no time-shifted hard negative
-    if not no_shift_neg and neg_max_shift > max_room:
+    if neg_max_shift > max_room:
         warnings.warn(
             f"Hard-negative shift up to {neg_max_shift} exceeds the room left by the preprocessed window ({max_room}); "
             f"larger shifts are clipped to {max_room}. Set aug_neg_max_shift <= {max_room} or increase window_size."
         )
-    if not no_shift_neg and min(neg_min_shift, max_room) <= contrastive_cfg.aug_max_shift:
+    if min(neg_min_shift, max_room) <= contrastive_cfg.aug_max_shift:
         warnings.warn(
             f"Hard-negative shifts start at {min(neg_min_shift, max_room)}, within the positive shift range "
             f"(up to aug_max_shift={contrastive_cfg.aug_max_shift}); the same offset can then be a positive and a negative."
@@ -2424,27 +2374,6 @@ def fit_contrastive(
 
 
     rot_precomp = build_rotation_precomp(edge_index=edge_index_local, n_nodes=n_nodes, device=device)
-
-    # Nodes per animal (_node_animals), for the negative augmentations
-    _, _, node_names = _build_edge_from_metainfo(
-        meta_info=meta_info, device=device, n_nodes=n_nodes, return_local=False, return_node_names=True,
-    )
-    prefixes = _node_animals(node_names, meta_info)
-    animal_nodes = [torch.tensor([i for i, p in enumerate(prefixes) if p == key], device=device)
-                    for key in dict.fromkeys(prefixes)]
-    if neg_aug:
-        types = tuple(contrastive_cfg.neg_aug_types)
-        if len(animal_nodes) < 2 and set(types) & {"offset", "rotation"}:
-            if "shuffle" not in types:
-                raise ValueError("Negative augmentations \"offset\" and \"rotation\" need two or more animals; "
-                                 "add \"shuffle\" to neg_aug_types.")
-            warnings.warn("Single animal: the negative augmentations \"offset\" and \"rotation\" are skipped.")
-        if "shuffle" in types and contrastive_cfg.neg_aug_block_len[0] >= window_len:
-            raise ValueError(f"neg_aug_block_len={tuple(contrastive_cfg.neg_aug_block_len)} needs blocks shorter than "
-                             f"contrastive_window={window_len} to shuffle.")
-        if "offset" in types and contrastive_cfg.neg_aug_offset[1] > max_room:
-            warnings.warn(f"neg_aug_offset up to {contrastive_cfg.neg_aug_offset[1]} exceeds the room left by the "
-                          f"preprocessed window ({max_room}); larger offsets are clipped to {max(max_room, 1)}.")
 
     # Create teacher
     teacher_cfg.include_latent_view=False
@@ -2645,7 +2574,6 @@ def fit_contrastive(
             contrastive_cfg=contrastive_cfg,
             rot_precomp=rot_precomp,
             window_len=window_len,
-            animal_nodes=animal_nodes,
         )
 
         # Train and validate
@@ -2659,7 +2587,7 @@ def fit_contrastive(
         val_logs = validate_one_epoch_indexed(
             model=model, dataloader=val_loader, step_fn=step_contrastive_distill,
             device=device, epoch=epoch, num_epochs=common_cfg.epochs,
-            ctx=SimpleNamespace(apply_distill=False,edge_index=edge_index_global,edge_index_local=edge_index_local,contrastive_cfg=contrastive_cfg, rot_precomp=rot_precomp, window_len=window_len, animal_nodes=animal_nodes,
+            ctx=SimpleNamespace(apply_distill=False,edge_index=edge_index_global,edge_index_local=edge_index_local,contrastive_cfg=contrastive_cfg, rot_precomp=rot_precomp, window_len=window_len,
                                 lejepa_predictor=lejepa_predictor, later_map=val_later_map, memory_X=val_mem_X, x_path=val_x_path,
                                 # regression teacher on the validation windows (targets with the training fits)
                                 regression_targets=regression_extras.get("val_targets"),
@@ -3455,7 +3383,7 @@ def _cosine01(u: float) -> float:
 def _shift_negative_weight(epoch: int, num_epochs: int, floor: float = 0.0, start: float = 1.0,
                            decay: Tuple[float, float] = (0.05, 0.45)) -> float:
     """
-    Weight of the time-shifted hard negative (first phase of the "schedule", decaying part of "neg_aug"), as fraction
+    Weight of the time-shifted hard negative (first phase of the "schedule"), as fraction
     t = epoch / num_epochs: start for t < decay[0], then log-cosine decay to floor (at least 1e-3) until t = decay[1],
     then floor.
     """
@@ -3979,108 +3907,6 @@ def _augment_full_rotation(  # pragma: no cover (suspected unused, 2026-11)
         _plot_augmentation._edge_index = edge_index
         _plot_augmentation(x, x_aug)
     return x_aug
-
-
-@contextmanager
-def _batchnorm_eval(model: nn.Module):
-    """Within the context, BatchNorm layers normalize with their running statistics (as at inference) and do not update
-    them; all other layers keep their mode. Gradients still flow."""
-    layers = [m for m in model.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
-    modes = [m.training for m in layers]
-    for m in layers:
-        m.eval()
-    try:
-        yield
-    finally:
-        for m, mode in zip(layers, modes):
-            m.train(mode)
-
-
-def _negative_augmentation(
-    x: torch.Tensor,                 # (B,T_full,N,3)
-    window_len: int,
-    animal_nodes: List[torch.Tensor],
-    types: Tuple[str, ...] = ("offset", "rotation", "shuffle"),
-    offset: Tuple[int, int] = (5, 15),
-    rotation: Tuple[float, float] = (90.0, 180.0),
-    block_len: Tuple[int, int] = (3, 8),
-    edge_index: Optional[torch.Tensor] = None,  # only used for plotting
-    plot: bool = False,
-) -> torch.Tensor:
-    """
-    Negative view of the same windows: per sample one of the types, applied to the full window (its centre crop is the
-    negative). plot=True shows the centre crop of one random window before and after. The poses and animals stay, the dynamics or the interaction break, so the static pose alone cannot tell
-    the negative from the positive.
-      "offset":   one random animal shifted in time against the others by +/- U[offset] frames (clipped to the room
-                  around the centre crop)
-      "rotation": the animal that is not the coordinate reference (largest variance of its mean position) rotated about
-                  its per-frame centre by +/- U[rotation] degrees
-      "shuffle":  the centre crop cut into blocks of U[block_len] frames, put together in random order
-    Offset and rotation are skipped with a single animal. Speeds stay with their frames and nodes.
-    """
-    B, T, N, _ = x.shape
-    device = x.device
-    base = (T - window_len) // 2
-    types = [t for t in types if t == "shuffle" or len(animal_nodes) > 1]
-    if not types:
-        raise ValueError("Negative augmentations \"offset\" and \"rotation\" need two or more animals; add \"shuffle\".")
-    out = x.clone()
-    choice = torch.randint(len(types), (B,), device=device)
-    rows = torch.arange(B, device=device)
-
-    for k, kind in enumerate(types):
-        sel = rows[choice == k]
-        n = sel.numel()
-        if n == 0:
-            continue
-        xs = x[sel]
-        sign = torch.randint(0, 2, (n,), device=device) * 2 - 1
-
-        if kind == "offset":
-            lo, hi = min(offset[0], max(base, 1)), min(offset[1], max(base, 1))
-            shift = torch.randint(lo, hi + 1, (n,), device=device) * sign
-            frames = (torch.arange(T, device=device)[None, :] + shift[:, None]).clamp(0, T - 1)  # (n,T)
-            shifted = xs[torch.arange(n, device=device)[:, None], frames]                         # (n,T,N,3)
-            animal = torch.randint(len(animal_nodes), (n,), device=device)
-            node_mask = torch.zeros(n, N, dtype=torch.bool, device=device)
-            for a_i, nodes in enumerate(animal_nodes):
-                node_mask[animal == a_i] |= torch.isin(torch.arange(N, device=device), nodes)
-            out[sel] = torch.where(node_mask[:, None, :, None], shifted, xs)
-
-        elif kind == "rotation":
-            spread = torch.stack([x[..., nodes, :2].mean(dim=2).var(dim=(0, 1)).sum() for nodes in animal_nodes])
-            nodes = animal_nodes[int(spread.argmax())]
-            angle = torch.empty(n, device=device).uniform_(*rotation) * sign * (math.pi / 180.0)
-            cos, sin = torch.cos(angle)[:, None, None], torch.sin(angle)[:, None, None]
-            pts = xs[:, :, nodes, :2]
-            centre = pts.mean(dim=2, keepdim=True)
-            rel = pts - centre
-            rotated = torch.stack([cos * rel[..., 0] - sin * rel[..., 1], sin * rel[..., 0] + cos * rel[..., 1]], dim=-1)
-            xs = xs.clone()
-            xs[:, :, nodes, :2] = rotated + centre
-            out[sel] = xs
-
-        else:  # shuffle: blocks of the centre crop in random order (never the original order)
-            W = window_len
-            lengths = torch.randint(block_len[0], block_len[1] + 1, (n, W), device=device)
-            ends = lengths.cumsum(dim=1)                                                        # (n,K) sorted
-            t = torch.arange(W, device=device).expand(n, W).contiguous()
-            block = torch.searchsorted(ends, t, right=True)                                     # (n,W) block of frame
-            rank = torch.rand(n, W, device=device).argsort(dim=1).argsort(dim=1)                # random block order
-            order = (rank.gather(1, block) * W + t).argsort(dim=1)
-            same = (order == t).all(dim=1)
-            if same.any():  # random order happened to be the original one: reverse the blocks instead
-                order[same] = ((W - rank[same].gather(1, block[same])) * W + t[same]).argsort(dim=1)
-            crop = xs[:, base:base + W]
-            xs = xs.clone()
-            xs[:, base:base + W] = crop[torch.arange(n, device=device)[:, None], order]
-            out[sel] = xs
-
-    if plot: # pragma: no cover
-        # show what changed (note: this plots only the centre crops, i.e. the negative before further augmentations)
-        _plot_augmentation._edge_index = edge_index
-        _plot_augmentation(x[:, base:base + window_len], out[:, base:base + window_len])
-    return out
 
 
 def _make_augmented_view(

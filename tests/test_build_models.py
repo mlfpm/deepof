@@ -1756,7 +1756,7 @@ def test_temperature_schedule():
 
 
 def test_shift_view_weights():
-    # Schedule: hard negative decaying to ~0, off, soft positive ramping to -1; neg_aug shift negatives stop at the floor
+    # Schedule: hard negative decaying to ~0, off, soft positive ramping to -1
     sched = [deepof.clustering.training._shift_schedule_weight(e, 40) for e in range(40)]
     assert sched[0] == 1.0 and 0 < sched[17] < 0.01 and sched[18:22] == [0.0] * 4 and sched[-1] == -1.0
     assert all(a >= b for a, b in zip(sched, sched[1:]))
@@ -1768,10 +1768,10 @@ def test_shift_view_weights():
     assert late[:20] == [2.0] * 20 and 0.1 < late[25] < 2.0 and late[30:] == [0.1] * 10
     assert all(a >= b for a, b in zip(late, late[1:])) and {neg(e, 40, 0.5, 0.5) for e in range(40)} == {0.5}
     utils = deepof.clustering.model_utils_new
-    with pytest.raises(ValueError, match="neg_aug_decay"):
+    with pytest.raises(ValueError, match="shift_view_mode"):
         utils.check_model_inputs(preprocessed_object=({}, {}), adjacency_matrix=np.eye(6), meta_info={},
                                  common_cfg=utils.CommonFitCfg(model_name="contrastive"),
-                                 contrastive_cfg=utils.ContrastiveCfg(neg_aug_decay=(0.6, 0.4)))
+                                 contrastive_cfg=utils.ContrastiveCfg(shift_view_mode="neg_aug"))
 
 
 @pytest.mark.parametrize("encoder_type", ["recurrent", "TCN", "transformer"])
@@ -2251,86 +2251,6 @@ def test_contrastive_step_with_prototypes(space):
     assert deepof.clustering.training.step_contrastive_distill(model, batch, ctx).logs["proto_loss"] is None
 
 
-@pytest.mark.parametrize("shift_fraction", [0.0, 0.5, 1.0])
-def test_contrastive_step_with_negative_augmentations(shift_fraction):
-    # The third view, per sample a negative augmentation or a time-shifted window, enters the loss
-    torch.manual_seed(0)
-    T, N, window_len = 24, 11, 12
-    model, edge_index_global, edge_index_local = _contrastive_test_setup(T, N, window_len)
-    ctx = SimpleNamespace(
-        edge_index=edge_index_global, edge_index_local=edge_index_local, window_len=window_len,
-        contrastive_cfg=deepof.clustering.model_utils_new.ContrastiveCfg(
-            contrastive_window=window_len, shift_view_mode="neg_aug", neg_aug_offset=(2, 4),
-            neg_aug_shift_fraction=shift_fraction, neg_aug_shift_floor=0.1),
-        rot_precomp=deepof.clustering.training.build_rotation_precomp(edge_index=edge_index_local, n_nodes=N, device="cpu"),
-        apply_distill=False, epoch=0, num_epochs=1, animal_nodes=[torch.arange(0, 5), torch.arange(5, N)],
-    )
-    result = deepof.clustering.training.step_contrastive_distill(
-        model, (torch.randn(4, T, N, 3), torch.randn(4, T, N, 1), torch.arange(4)), ctx)
-    result.loss.backward()
-    assert torch.isfinite(result.loss)
-    assert sum(p.grad.abs().sum() for p in model.parameters() if p.grad is not None) > 0
-    assert all(-1 <= result.logs[k] <= 1 for k in ("v3_similarity", "v3v3_similarity"))
-    assert all(m.training for m in model.modules())  # BatchNorm back in training mode
-
-
-def test_batchnorm_eval():
-    # Running statistics are used and stay untouched, other layers keep their mode, the mode is restored
-    torch.manual_seed(0)
-    model = torch.nn.Sequential(torch.nn.BatchNorm1d(3), torch.nn.Dropout(0.5)).train()
-    x = torch.randn(32, 3) * 5 + 2
-    model(x)
-    state = {k: v.clone() for k, v in model.state_dict().items()}
-    with deepof.clustering.training._batchnorm_eval(model):
-        assert not model[0].training and model[1].training
-        out = model[0](x)
-    assert all(torch.equal(v, model.state_dict()[k]) for k, v in state.items())
-    assert torch.allclose(out, model.eval()[0](x))  # as at inference
-    assert model.train()[0].training
-
-
-def test_negative_augmentation():
-    torch.manual_seed(0)
-    B, T, W = 16, 20, 10
-    base = (T - W) // 2
-    neg = deepof.clustering.training._negative_augmentation
-    animals = [torch.tensor([0, 1, 2]), torch.tensor([3, 4, 5])]
-    x = torch.randn(B, T, 6, 3)
-    x[:, :, :3, :2] *= 0.01  # animal 0 is the coordinate reference, animal 1 moves around
-
-    # offset: one animal unchanged, the other taken from 2-4 frames earlier or later
-    out = neg(x, W, animals, types=("offset",), offset=(2, 4))
-    crop, orig = out[:, base:base + W], x[:, base:base + W]
-    for b in range(B):
-        moved = [a for a in animals if not torch.equal(crop[b][:, a], orig[b][:, a])]
-        assert len(moved) == 1
-        assert any(torch.equal(crop[b][:, moved[0]], x[b, base + d:base + d + W][:, moved[0]])
-                   for d in (-4, -3, -2, 2, 3, 4))
-
-    # rotation: the moving animal is rotated rigidly about its centre by 90-180 degrees, the reference stays
-    out = neg(x, W, animals, types=("rotation",), rotation=(90.0, 180.0))
-    assert torch.equal(out[:, :, :3], x[:, :, :3]) and torch.equal(out[..., 2], x[..., 2])
-    rel_in = x[:, :, 3:, :2] - x[:, :, 3:, :2].mean(dim=2, keepdim=True)
-    rel_out = out[:, :, 3:, :2] - out[:, :, 3:, :2].mean(dim=2, keepdim=True)
-    assert torch.allclose(rel_in.norm(dim=-1), rel_out.norm(dim=-1), atol=1e-5)
-    cos = (rel_in * rel_out).sum(-1) / (rel_in.norm(dim=-1) * rel_out.norm(dim=-1))
-    assert (cos <= 1e-4).all()
-
-    # shuffle: the crop is a block permutation of its own frames (never the original order), the rest stays
-    x = torch.arange(T, dtype=torch.float32)[None, :, None, None].expand(B, T, 6, 3).clone()
-    out = neg(x, W, [torch.arange(6)], types=("shuffle",), block_len=(3, 4))
-    assert torch.equal(out[:, :base], x[:, :base]) and torch.equal(out[:, base + W:], x[:, base + W:])
-    frames = out[:, base:base + W, 0, 0].long()
-    for b in range(B):
-        assert sorted(frames[b].tolist()) == list(range(base, base + W))
-        assert frames[b].tolist() != list(range(base, base + W))
-        runs = [len(r) for r in np.split(frames[b].numpy(), np.where(np.diff(frames[b].numpy()) != 1)[0] + 1)]
-        assert len(runs) > 1
-
-    with pytest.raises(ValueError, match="two or more animals"):
-        neg(x, W, [torch.arange(6)], types=("offset", "rotation"))
-
-
 def test_contrastive_edges():
     # Inference edges are recomputed from the nodes with the training edge index
     _, edge_index_global, _ = _contrastive_test_setup()
@@ -2404,30 +2324,20 @@ def _fit_contrastive(out_path, epochs=2, teacher=None, **contrastive):
 
 
 def test_fit_contrastive_options(tmp_path):
-    # All optional parts of the contrastive training at once: regression teacher (nodes view), predictive loss,
-    # prototypes from the first epoch and negative augmentations (single animal: block shuffle only)
+    # Optional parts of the contrastive training at once: regression teacher (nodes view), predictive loss,
+    # prototypes from the first epoch, and scheduled third view
     teacher = deepof.clustering.model_utils_new.TurtleTeacherCfg(
         use_turtle_teacher=True, teacher_mode="regression", include_nodes_view=True, include_edges_view=False,
         regression_bottleneck_dim=0, pca_nodes_dim=2)
     model_val, _, _, logs = _fit_contrastive(
         str(tmp_path), teacher=teacher, contrastive_loss_function="nce", predictive_weight=1.0, proto_weight=0.5,
-        proto_clusters=(2,), proto_warmup_epochs=0, shift_view_mode="neg_aug", neg_aug_types=("shuffle",),
-        neg_aug_block_len=(3, 4))
+        proto_clusters=(2,), proto_warmup_epochs=0, shift_view_mode="schedule")
     assert isinstance(model_val, deepof.clustering.models_new.ContrastivePT)
     assert len(logs["train"]["total_loss"]) == 2 and all(torch.isfinite(torch.tensor(logs["train"]["total_loss"])))
     # Regression teacher only: no contrastive or predictive loss, no third view
     teacher.regression_target_frames = 4  # targets from the centre frames of the 12-frame view
     logs = _fit_contrastive(str(tmp_path), epochs=1, teacher=teacher, contrastive_weight=0.0, shift_view_mode="off")[3]
     assert np.isfinite(logs["train"]["total_loss"]).all() and logs["train"]["total_loss"][0] > 0
-
-    # Negative augmentations that can not work are refused before the training
-    with pytest.raises(ValueError, match="two or more animals"):
-        _fit_contrastive(str(tmp_path), shift_view_mode="neg_aug", neg_aug_types=("offset",))
-    with pytest.raises(ValueError, match="shorter than"):
-        _fit_contrastive(str(tmp_path), shift_view_mode="neg_aug", neg_aug_types=("shuffle",), neg_aug_block_len=(12, 14))
-    with pytest.warns(UserWarning, match="Single animal"):
-        _fit_contrastive(str(tmp_path), epochs=1, shift_view_mode="neg_aug", neg_aug_types=("shuffle", "rotation"),
-                         neg_aug_block_len=(3, 4))
 
 
 def test_vicreg_loss():

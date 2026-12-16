@@ -85,10 +85,6 @@ class CommonFitCfg:
     diag_max_batches: int = 4
     seed: Optional[int] = 0
 
-    # Tuning
-    limit_train_batches: Optional[int] = 1000
-    limit_val_batches: Optional[int] = 1000
-
     #TCN encoder
     tcn_conv_filters: Optional[int] = 32
     tcn_kernel_size: Optional[int] = 4
@@ -289,30 +285,9 @@ class ContrastiveCfg:
     # Role of the time-shifted third view (nce loss only), its shift range is aug_neg_min_shift..aug_neg_max_shift:
     # "schedule" (hard negative, then off, then similarity-gated positive over the course of training), "off" (no
     # shifted view), or "soft_positive" (positive weighted 2 * sigmoid(-soft_temporal_tau * |dt|) throughout, with dt
-    # the frame distance to the anchor view, as the temporal soft assignments of SoftCLT, Lee et al. 2024), or
-    # "neg_aug" (mixed hard negatives: per sample, with probability neg_aug_shift_fraction the time-shifted window,
-    # whose weight decays from 1.0 to neg_aug_shift_floor over the first 45% of training (as the first phase of
-    # "schedule"), otherwise a negative augmentation of the same, unshifted window with the constant weight
-    # neg_aug_weight; a weight of 1.0 weighs the third view like all batch negatives together)
+    # the frame distance to the anchor view, as the temporal soft assignments of SoftCLT, Lee et al. 2024)
     shift_view_mode: str = "schedule"
     soft_temporal_tau: float = 0.1
-    # Negative augmentations ("neg_aug"), one type drawn per sample: "offset" (one animal shifted in time against the
-    # others by neg_aug_offset frames), "rotation" (the animal that is not the coordinate reference rotated about its
-    # centre by neg_aug_rotation degrees, either direction), "shuffle" (blocks of neg_aug_block_len frames in random
-    # order). They keep the poses and animals but break the dynamics or the interaction, so the static pose alone
-    # cannot tell them from the positive; offset and rotation need two or more animals
-    neg_aug_weight: float = 1.0
-    neg_aug_shift_fraction: float = 0.5  # 0: negative augmentations only
-    neg_aug_shift_floor: float = 0.0  # 0: the time-shifted negatives are off after 45% of training
-    # Weight of the time-shifted negatives before the decay (1.0 weighs them like all batch negatives together) and the
-    # decay window as fractions of training: constant neg_aug_shift_start until neg_aug_decay[0], log-cosine decay to
-    # neg_aug_shift_floor until neg_aug_decay[1], then the floor (floor = start: constant weight)
-    neg_aug_shift_start: float = 1.0
-    neg_aug_decay: Tuple[float, float] = (0.05, 0.45)
-    neg_aug_types: Tuple[str, ...] = ("offset", "rotation", "shuffle")
-    neg_aug_offset: Tuple[int, int] = (5, 15)
-    neg_aug_rotation: Tuple[float, float] = (90.0, 180.0)
-    neg_aug_block_len: Tuple[int, int] = (3, 8)
     # Prototype loss (ProtoNCE of PCL, Li et al. 2021), added to the contrastive loss with weight proto_weight (0: off).
     # From epoch proto_warmup_epochs on, the unaugmented training windows are clustered with spherical k-means at the
     # start of every epoch, once per entry of proto_clusters; both augmented views are pulled towards the prototype of
@@ -882,34 +857,7 @@ def check_model_inputs(
               "\"temperature_end\" needs to be None or greater than 0")
         one_of("temperature_schedule", str(c.temperature_schedule).lower(), ["ramp", "linear", "cycle"])
         check(is_int(c.temperature_cycle_epochs, 2), "\"temperature_cycle_epochs\" needs to be an integer >= 2")
-        one_of("shift_view_mode", str(c.shift_view_mode).lower(), ["schedule", "off", "soft_positive", "neg_aug"])
-        check(is_number(c.neg_aug_weight, 0, strict_min=True), "\"neg_aug_weight\" needs to be greater than 0")
-        check(is_number(c.neg_aug_shift_fraction, 0, 1), "\"neg_aug_shift_fraction\" needs to be between 0 and 1")
-        check(is_number(c.neg_aug_shift_start, 0, strict_min=True), "\"neg_aug_shift_start\" needs to be greater than 0")
-        check(is_number(c.neg_aug_shift_floor, 0) and (not is_number(c.neg_aug_shift_start, 0)
-                                                      or c.neg_aug_shift_floor <= c.neg_aug_shift_start),
-              "\"neg_aug_shift_floor\" needs to be between 0 and \"neg_aug_shift_start\"")
-        d = c.neg_aug_decay
-        check(isinstance(d, (tuple, list)) and len(d) == 2 and all(is_number(v, 0, 1) for v in d) and d[0] <= d[1],
-              "\"neg_aug_decay\" needs to be a (start, end) pair of training fractions with 0 <= start <= end <= 1")
-        check(
-            isinstance(c.neg_aug_types, (tuple, list)) and len(c.neg_aug_types) > 0
-            and all(t in ("offset", "rotation", "shuffle") for t in c.neg_aug_types),
-            "\"neg_aug_types\" needs to be a non-empty tuple of \"offset\", \"rotation\" and \"shuffle\"",
-        )
-        for name, minimum, maximum, integer in (
-            ("neg_aug_offset", 1, None, True),
-            ("neg_aug_rotation", 0, 180, False),
-            ("neg_aug_block_len", 1, None, True),
-        ):
-            r = getattr(c, name)
-            check(
-                isinstance(r, (tuple, list)) and len(r) == 2
-                and all((is_int(v, minimum) if integer else is_number(v, minimum, maximum, strict_min=True)) for v in r)
-                and r[0] <= r[1],
-                f"\"{name}\" needs to be a (min, max) pair with {minimum} {'<=' if integer else '<'} min <= max"
-                + (f" <= {maximum}" if maximum is not None else ""),
-            )
+        one_of("shift_view_mode", str(c.shift_view_mode).lower(), ["schedule", "off", "soft_positive"])
         check(is_number(c.soft_temporal_tau, 0), "\"soft_temporal_tau\" needs to be >= 0")
         check(is_number(c.proto_weight, 0), "\"proto_weight\" needs to be >= 0")
         check(is_number(c.predictive_weight, 0), "\"predictive_weight\" needs to be >= 0")
@@ -1127,8 +1075,6 @@ def embedding_per_video(
     softcounts_extraction_method = None,
     embedding_gates: str = "Center",
     states_per_gate: Union[int, list] = 30,
-    quality_threshold: float = 0.75,
-    frac_bps_below: float = 0.5,
     samples_max: Optional[int] = None,
     M_gates: int = 1,
     n_micro: int = 200,
@@ -1167,7 +1113,7 @@ def embedding_per_video(
             "consensus" (optional multi-seed consensus modularity via deepof.post_hoc.get_contrastive_soft_counts_consensus:
             runs n_consensus_seeds modularity fits, eliminates unsupported orphan states, applies post-consensus Viterbi,
             and supports automatic K* = median(max_q) when states_per_gate is None or "auto"), "bace", "kmeans",
-            "msm" (MSM-PCCA), "combined" (PCCA with oversized state split), "pcca_counts", "gmm", or "msm_chaos" (deprecated).
+            "msm" (MSM-PCCA), "combined" (PCCA with oversized state split), "pcca_counts", or "gmm".
         states_per_gate (int, list, or "auto"/None): Number of clusters per gate (default 30 with M_gates=1). With
             softcounts_extraction_method="consensus", pass None or "auto" to select K* = median(max_q) automatically.
         split_factor (float): Only for "combined": states holding more than split_factor / states_per_gate of the samples are split into round(share * states_per_gate) sub-states, so the number of clusters can grow. Defaults to 3.
@@ -1194,12 +1140,9 @@ def embedding_per_video(
     """
 
     extract_pair = _extract_pair_to_gate_key(coordinates, extract_pair)
-    methods = {"gmm", "bace", "msm", "kmeans", "combined", "msm_chaos", "modularity", "pcca_counts", "consensus"}
+    methods = {"gmm", "bace", "msm", "kmeans", "combined", "modularity", "pcca_counts", "consensus"}
     if softcounts_extraction_method is not None and softcounts_extraction_method not in methods: # pragma: no cover
         raise ValueError(f"\"softcounts_extraction_method\" needs to be None or one of {sorted(methods)}!")
-    if softcounts_extraction_method == "msm_chaos":
-        warnings.warn("softcounts_extraction_method=\"msm_chaos\" (the former \"combined\") is deprecated and will be "
-                      "removed; \"combined\" now splits oversized MSM-PCCA states instead.", DeprecationWarning)
 
     # at some point _check_enum_inputs will get moved somewhere else and be reworked to function as a general guard function 
     deepof.visuals_utils._check_enum_inputs(
@@ -1432,8 +1375,6 @@ def embedding_per_video(
             extract_pair=extract_pair,
             embedding_gates=embedding_gates,
             states_per_gate=states_per_gate,
-            quality_threshold=quality_threshold,
-            frac_bps_below=frac_bps_below,
             M_gates=M_gates,
             n_micro=n_micro,
             lagtime=lagtime,
@@ -1528,7 +1469,7 @@ def _social_column_weights(social_share, social_dim: int, n_columns: int, method
         raise ValueError("social_share needs a per-animal model with social context (and its social_dim).")
     if not 0.0 < social_share < 1.0:
         raise ValueError("social_share needs to be between 0 and 1 (both excluded).")
-    if method in ("gmm", "msm_chaos"):
+    if method == "gmm":
         raise ValueError(f"social_share is not supported for softcounts_extraction_method=\"{method}\".")
     n_own = n_columns - social_dim
     weights = np.ones(n_columns)
@@ -1546,8 +1487,6 @@ def soft_counts_from_embeddings(
     extract_pair: Any = None,
     embedding_gates: str = "Center",
     states_per_gate: Optional[Union[int, str, list]] = 30,
-    quality_threshold: float = 0.75,
-    frac_bps_below: float = 0.5,
     M_gates: int = 1,
     n_micro: int = 200,
     lagtime: int = 3,
@@ -1612,7 +1551,7 @@ def soft_counts_from_embeddings(
     # standardize=None follows the embeddings, True / False sets it
     if standardize is None:
         standardize = not getattr(embeddings, "_view_space", False)
-    if not standardize and softcounts_extraction_method in ("gmm", "msm_chaos"):
+    if not standardize and softcounts_extraction_method == "gmm":
         raise ValueError(f"softcounts_extraction_method=\"{softcounts_extraction_method}\" is not available for "
                          "embeddings in the view space: use embedding_space=\"backbone\".")
     column_weights = None
@@ -1648,7 +1587,7 @@ def soft_counts_from_embeddings(
             gate_edges=gate_edges,
             table_suffix=table_suffix,
         )
-    elif softcounts_extraction_method in {"bace", "msm", "kmeans", "combined", "msm_chaos", "modularity", "pcca_counts"}:
+    elif softcounts_extraction_method in {"bace", "msm", "kmeans", "combined", "modularity", "pcca_counts"}:
 
         soft_counts_dict = deepof.post_hoc.get_contrastive_soft_counts_msm_pcca(
             coordinates=coordinates,
@@ -1673,28 +1612,6 @@ def soft_counts_from_embeddings(
             column_weights=column_weights,
             standardize=standardize,
         )
-        if softcounts_extraction_method == "msm_chaos":
-
-            supervised_chaos = deepof.post_hoc.get_supervised_chaos(coordinates, quality_threshold, frac_bps_below)
-
-            soft_counts_chaos_dict = deepof.post_hoc.get_contrastive_soft_counts_gmm(
-                coordinates=coordinates,
-                embeddings=embeddings,
-                window_size=window_size,
-                animal_ids=animal_id,
-                supervised_annotations=supervised_chaos,
-                temporal_smooth_win=1,
-                N_clusters_per_gate=states_per_gate,
-                embedding_gates=['anychaos'],
-                M_gates=M_gates,
-                gate_edges=None,
-            )
-            soft_counts_dict = deepof.post_hoc.add_chaos_gates(
-                coordinates=coordinates, 
-                soft_counts_dict=soft_counts_dict, 
-                soft_counts_chaos_dict=soft_counts_chaos_dict,
-                supervised_chaos=supervised_chaos,
-                window_size=window_size)
     elif softcounts_extraction_method == "consensus":
 
         soft_counts_dict = deepof.post_hoc.get_contrastive_soft_counts_consensus(

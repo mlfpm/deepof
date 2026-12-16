@@ -113,8 +113,8 @@ push = true
     '^version = "{version}"',
     '^current_version = "{version}"',
 ]
-"deepof/data.py" = [
-    'current_deepof_version="{version}"',
+"deepof/config.py" = [
+    'DEEPOF_VERSION = "{version}"',
 ]
 "setup.py" = [
     'version="{version}"',

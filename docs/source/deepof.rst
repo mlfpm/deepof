@@ -20,10 +20,26 @@ deepof.arena\_utils module
    :undoc-members:
    :show-inheritance:
 
+deepof.conditions module
+------------------------
+
+.. automodule:: deepof.conditions
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 deepof.config module
--------------------------------
+--------------------
 
 .. automodule:: deepof.config
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+deepof.custom\_gui module
+-------------------------
+
+.. automodule:: deepof.custom_gui
    :members:
    :undoc-members:
    :show-inheritance:
@@ -68,10 +84,10 @@ deepof.post\_hoc module
    :undoc-members:
    :show-inheritance:
 
-deepof.post\_hoc module
------------------------
+deepof.skeleton module
+----------------------
 
-.. automodule:: deepof.post_hoc
+.. automodule:: deepof.skeleton
    :members:
    :undoc-members:
    :show-inheritance:

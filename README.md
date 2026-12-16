@@ -39,7 +39,7 @@ If you do not need this most thorough tutorial, just keep reading the following 
 The easiest way to install DeepOF is to use [pip](https://pypi.org/project/deepof). Create and activate a virtual environment with Python >=3.9 and <3.12, for example using conda:
 
 ```bash
-conda create -n deepof python=3.9
+conda create -n deepof python=3.10
 ```
 
 Then, activate the environment and install DeepOF:
@@ -52,7 +52,7 @@ pip install deepof
 Or use [poetry](https://python-poetry.org/):
 
 ```bash
-# after installing poetry and clonning the DeepOF repository, just run
+# after installing poetry and cloning the DeepOF repository, just run
 poetry install # from the main directory
 ```
 
@@ -82,12 +82,12 @@ my_deepof_project = deepof.data.Project(
 This command will create a ```deepof.data.Project``` object storing all the necessary information to start. There are
 many parameters that we can set here, but let's stick to the basics for now.
 
-One you have this, you can run you project using the ```.create()``` method, which will do quite a lot of computing under
+Once you have this, you can run your project using the ```.create()``` method, which will do quite a lot of computing under
 the hood (load your data, smooth your trajectories, compute distances, angles, and areas between body parts, and save all
 results to disk). The returned object belongs to the ```deepof.data.Coordinates``` class.
 
 ```python
-my_project = my_project.create(verbose=True)
+my_project = my_deepof_project.create(verbose=True)
 ```
 
 Once you have this, you can do several things! But let's first explore how the results of those computations mentioned
@@ -111,18 +111,31 @@ center the data to "Center" and set ```align="Nose", align_inplace=True```, all 
 way that will keep the Center-Nose axis fixed. This is useful to constrain the set of movements that one can extract
 with our unsupervised methods.
 
-As mentioned above, the two main analyses that you can run are supervised and unsupervised. They are executed by
-the ```.supervised_annotation()``` method, and the ```.deep_unsupervised_embedding()``` methods of the ```deepof.data.Coordinates```
-class, respectively.
+As mentioned above, the two main analyses that you can run are supervised and unsupervised. Supervised annotation runs via
+```.supervised_annotation()``` on ```deepof.data.Coordinates```; for the unsupervised pipeline, build a graph dataset with
+```.get_graph_dataset()```, train the default contrastive model with ```.deep_unsupervised_embedding()```, and extract
+per-video embeddings and soft cluster counts with ```deepof.clustering.model_utils_new.embedding_per_video()```.
 
 ```python
+import deepof.clustering.model_utils_new as model_utils
+
 supervised_annot = my_project.supervised_annotation()
-gmvae_embedding  = my_project.deep_unsupervised_embedding()
+
+graph_dataset, adj_matrix, to_preprocess, global_scaler, meta_info = my_project.get_graph_dataset()
+trained_model, _, _ = my_project.deep_unsupervised_embedding(
+  preprocessed_object=graph_dataset,
+  adjacency_matrix=adj_matrix,
+  meta_info=meta_info,
+)
+embeddings, soft_counts = model_utils.embedding_per_video(
+  my_project, to_preprocess, trained_model, meta_info, global_scaler=global_scaler
+)
 ```
 
-The former returns a ```deepof.data.TableDict``` object, with a pandas.DataFrame per experiment containing a series of
-annotations. The latter is a bit more complicated: it returns a series of objects that depend on the model selected (we 
-offer three flavours of deep clustering models), and allow for further analysis comparing cluster expression and dynamics.
+The supervised pipeline returns a ```deepof.data.TableDict``` object with a ```pandas.DataFrame``` per experiment containing
+rule-based and classifier annotations. The unsupervised pipeline trains a PyTorch model (defaulting to Contrastive with
+Target-Guided SoftCLT and a multi-view regression teacher; VaDE and VQVAE are also supported) and extracts embeddings
+and modularity-clustered soft counts for downstream analysis of cluster expression and dynamics.
 
 That's it for this (very basic) introduction. Check out the tutorials and [full documentation](https://deepof.readthedocs.io/en/latest/index.html) for details!
 

@@ -7,50 +7,46 @@ Changelog
 
 Added
 -------
-- Added input option animal_presence_threshold to allow the user to adjust the likelihood threshold at which animals are set visible or not.
-- Added method `subset_experiments` to `class Coordinates` to enable true project subsetting (i.e. make a copy of your project only containing specific experiments) 
-- Added scale adjustment that is automatically performed during loading of old arena data in case the scale of the new and old projects deviate. If scales deviate, the user is notified with a print statement 
-- Added new clustering plot for supervised behaviors
-- Addedn vicereg loss as an option for contrastive model
-- Added new viterbi extraction option for contrastive soft_counts to `embedding_per_video`
- 
+- Added Target-Guided SoftCLT contrastive training (``contrastive_loss_function="softclt"``) with a 48-D shared bottleneck and equal-weight multi-view regression teacher (edges, angles, kinematics, and proximity-faded social context).
+- Added per-animal egocentric window preprocessing (``per_animal=True``, ``align_per_window=True``, ``include_angles=True``, ``include_kinematics=True``) in ``Coordinates.get_graph_dataset``.
+- Added modularity clustering with Viterbi decoding (``softcounts_extraction_method="modularity"``, ``M_gates=1``) and optional multi-seed consensus modularity clustering (``softcounts_extraction_method="consensus"`` in ``embedding_per_video`` / ``soft_counts_from_embeddings`` and ``deepof.post_hoc.get_contrastive_soft_counts_consensus``), with automatic cluster-count selection (``K* = median(max_q)``).
+- Added VICReg (``vicreg``) and optional experimental paper-ablation options (``vamp2``, ``lejepa``, ``include_occlusion_view``, ``zero_mask_imputed``, ``slow_dim``; all disabled by default) for contrastive models.
+- Added custom labelling-scheme / skeleton utilities and GUI modules (``deepof.skeleton``, ``deepof.custom_gui``, ``deepof.conditions``).
+- Added input option ``animal_presence_threshold`` to adjust the likelihood threshold at which animals are considered visible.
+- Added ``Coordinates.subset_experiments`` to copy a project containing only selected experiments.
+- Added automatic scale adjustment (with notification) when loading arena data whose scale deviates from the current project.
+- Added new clustering plot for supervised behaviors and additional binning options in ``return_supervised_summary``.
 
 Changed
 -------
-- For arena loading, scaling information will now be adopted from the new project and the user will be informed, if scales differ
-- Changed "no behavior" error in `plot_behavior_trends` to warning.
-- Upgaded arena loading to also allow the loading of data with only partially matching keys to then complete the ROI labelling
-- Encoder and model name name inputs are no longer case sensitive
-- Added minimum movement threshold to distancem measurement 
-- Updated arena export to also work for continuous behaviors by displaying current behavior value for continuous behavior, if detected.
-- Most plotting functions now also accept a list of roi numbers as input instead of a single roi number. In these instances rois will be processed by "or" logic, i.e. for input [1,2]: is the mouse in roi 1 or roi 2.
-- `return_supervised_summary` has now more binning options.
-- Exposed more model training options to user such as details to TCN settings
-- Updated contrastive model 
+- Aligned end-to-end unsupervised defaults across preprocessing (``get_graph_dataset``), model training (``CommonFitCfg`` / ``TurtleTeacherCfg`` / ``ContrastiveCfg`` via ``resolve_model_configs``), and post-hoc clustering (``embedding_per_video``, ``cluster_number_selection``) to the finalized Contrastive + modularity recipe.
+- Updated graph encoder input layout to per-node time series (``input_layout="nodes"``) while preserving automatic ``"legacy"`` compatibility for 0.9.0 checkpoints.
+- Exposed additional TCN and contrastive training options via config dataclasses and ``train_deepof_model``; encoder and model name inputs are no longer case sensitive.
+- Upgraded arena loading to adopt scaling from the new project (notifying on scale differences) and to allow partially matching keys for completing ROI labelling.
+- Updated arena video export to display continuous behavior values when detected, and changed the "no behavior" error in ``plot_behavior_trends`` to a warning.
+- Added minimum movement threshold to distance measurement and extended plotting functions to accept lists of ROI numbers (combined with OR logic).
+- Cleaned and aligned runtime dependency constraints across ``requirements.txt``, ``setup.py``, and ``pyproject.toml`` for Python 3.10/3.11 compatibility.
+
+Removed
+-------
+- Removed the unused negative-augmentation contrastive pathway (``shift_view_mode="neg_aug"`` and ``neg_aug_*`` parameters).
+- Removed the deprecated quality-based chaos gating readout (``softcounts_extraction_method="msm_chaos"``, ``get_supervised_chaos``, ``add_chaos_gates``) and unused ``limit_train_batches`` / ``limit_val_batches`` config fields.
 
 Bug Fixes
 ---------
-- legend in `plot_enrichment` is now displayed correctly if an experiment condition with more than two condition values is used.
-- In some systems bit_precisions below 64 were not automatically applied within some numba cofunctions nversions which led to crashes. This is fixed now
-- Fixed minor bug that reset visual scaling for rois if all points of a roi were deleted and redrawn.
-- Fixed DDP debug info print that was not supposed to be printed
-- Fixed bug in arena creation "already exists" check in which projects with very similar names were falsely identified as the same project and hence arena loading was incorrectly prohibited
-- Fixed typo in contrastive_loss_function_ops that led to dcl loss not being usable
-
-
-Known Issues
-------------
-- Some of the new clustering / PyTorch translation code may require additional review for GPU usage on Windows; tests and transfer utilities are included to help.
-
-Compatibility
--------------
-- Minor breaking change: `deepof.__init__` no longer auto-imports `models`. If your code relied on `import deepof; deepof.models`, please update to `import deepof.models`.
+- Fixed ``filter_short_bouts`` (``min_bout_duration=None``) so boolean masks average over ``True`` bouts only instead of including ``False`` gaps.
+- Fixed ``Coordinates.edit_arenas`` so projects are only saved when ``overwrite_old=True``, arena images update outside the per-key loop, and stored coordinate/distance/area tables are rescaled cleanly when arena scale changes.
+- Fixed DistributedDataParallel (DDP) training in ``fit_contrastive`` (materialize lazy CensNet parameters before DDP wrapping) and ``teacher_model.py`` (pass ``ddp_shard=False`` to teacher data loaders).
+- Fixed silent ``loss_space`` fallback in ``train_deepof_model`` and removed duplicated default definitions across training entry points.
+- Fixed all-NaN video dropping in preprocessing when derived kinematics/social columns are present.
+- Fixed legend display in ``plot_enrichment`` when experimental conditions have more than two values.
+- Fixed numba precision conversion crashes on some systems when ``bit_precision`` is below 64.
+- Fixed minor bug that reset visual ROI scaling when all points of an ROI were deleted and redrawn, removed stray DDP debug print, fixed arena "already exists" prefix-matching false positives, and fixed typo preventing ``dcl`` contrastive loss from being used.
 
 Additional Information
 ----------------------
-- Release Date: 2026-07-14
+- Release Date: 2026-XX-XX
 - Supported Platforms: Windows, Linux, MacOS
-- Download Link: https://pypi.org/project/deepof/0.9.0/
 - Full Documentation: https://deepof.readthedocs.io/en/latest/index.html
 - Feedback and Bug Reports: https://github.com/mlfpm/deepof/issues
 

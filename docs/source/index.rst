@@ -126,24 +126,24 @@ The main module with which you'll interact is called ```deepof.data```. Let's im
 
    import deepof.data
    my_deepof_project = deepof.data.Project(
-      project_path=".", # Path where to create project files
-      video_path="/path/to/videos", # Path to DLC tracked videos
-      table_path="/path/to/tables", # Path to DLC output
-      project_name="my_deepof_project", # Name of the current project
-      exp_conditions={exp_ID: exp_condition} # Dictionary containing one or more experimental conditions per provided video
-      bodypart_graph="deepof_14" # Labelling scheme to use. See the last tutorial for details
+      project_path=".",  # Path where to create project files
+      video_path="/path/to/videos",  # Path to DLC or SLEAP tracked videos
+      table_path="/path/to/tables",  # Path to DLC or SLEAP output
+      project_name="my_deepof_project",  # Name of the current project
+      exp_conditions={exp_ID: exp_condition},  # Dictionary containing one or more experimental conditions per provided video
+      bodypart_graph="deepof_14",  # Labelling scheme to use. See the custom labels tutorial for details
     )
 
-This command will create a ```deepof.data.Project``` object storing all the necessary information to start. There are
+This command will create a ``deepof.data.Project`` object storing all the necessary information to start. There are
 many parameters that we can set here, but let's stick to the basics for now.
 
-One you have this, you can run you project using the ```.create()``` method, which will do quite a lot of computing under
+Once you have this, you can run your project using the ``.create()`` method, which will do quite a lot of computing under
 the hood (load your data, smooth your trajectories, compute distances, angles, and areas between body parts, and save all
-results to disk). The returned object belongs to the ```deepof.data.Coordinates``` class.
+results to disk). The returned object belongs to the ``deepof.data.Coordinates`` class.
 
 .. code:: python
 
-   my_project = my_project.create(verbose=True)
+   my_project = my_deepof_project.create(verbose=True)
 
 Once you have this, you can do several things! But let's first explore how the results of those computations mentioned
 are stored. To extract trajectories, distances, angles and/or areas, you can respectively type:
@@ -166,20 +166,33 @@ center the data to "Center" and set ```align="Nose", align_inplace=True```, all 
 way that will keep the Center-Nose axis fixed. This is useful to constrain the set of movements that one can extract
 with our unsupervised methods.
 
-As mentioned above, the two main analyses that you can run are supervised and unsupervised. They are executed by
-the ```.supervised_annotation()``` method, and the ```.deep_unsupervised_embedding()``` methods of the ```deepof.data.Coordinates```
-class, respectively.
+As mentioned above, the two main analyses that you can run are supervised and unsupervised. Supervised annotation runs via
+``.supervised_annotation()`` on ``deepof.data.Coordinates``; for the unsupervised pipeline, build a graph dataset with
+``.get_graph_dataset()``, train the default contrastive model with ``.deep_unsupervised_embedding()``, and extract
+per-video embeddings and soft cluster counts with ``deepof.clustering.model_utils_new.embedding_per_video()``.
 
 .. code:: python
 
+   import deepof.clustering.model_utils_new as model_utils
+
    supervised_annot = my_project.supervised_annotation()
-   gmvae_embedding  = my_project.deep_unsupervised_embedding()
 
-The former returns a ```deepof.data.TableDict``` object, with a pandas.DataFrame per experiment containing a series of
-annotations. The latter is a bit more complicated: it returns a series of objects that depend on the model selected (we
-offer three flavours of deep clustering models), and allow for further analysis comparing cluster expression and dynamics.
+   graph_dataset, adj_matrix, to_preprocess, global_scaler, meta_info = my_project.get_graph_dataset()
+   trained_model, _, _ = my_project.deep_unsupervised_embedding(
+      preprocessed_object=graph_dataset,
+      adjacency_matrix=adj_matrix,
+      meta_info=meta_info,
+   )
+   embeddings, soft_counts = model_utils.embedding_per_video(
+      my_project, to_preprocess, trained_model, meta_info, global_scaler=global_scaler
+   )
 
-That's it for this (very basic) introduction. Check out the tutorials too see both pipelines in action, and the full API
+The supervised pipeline returns a ``deepof.data.TableDict`` object with a ``pandas.DataFrame`` per experiment containing
+rule-based and classifier annotations. The unsupervised pipeline trains a PyTorch model (defaulting to Contrastive with
+Target-Guided SoftCLT and a multi-view regression teacher; VaDE and VQVAE are also supported) and extracts embeddings
+and modularity-clustered soft counts for downstream analysis of cluster expression and dynamics.
+
+That's it for this (very basic) introduction. Check out the tutorials to see both pipelines in action, and the full API
 reference for details!
 
 Tutorials
@@ -222,12 +235,18 @@ API Reference
 
 * `deepof.data (main data-wrangling module) <_generated/deepof.data.html>`_
 * `deepof.utils (data-wrangling auxiliary functions) <_generated/deepof.utils.html>`_
-* `deepof.models (deep unsupervised models) <_generated/deepof.models.html>`_
-* `deepof.hypermodels (deep unsupervised hypermodels for hyperparameter tuning) <_generated/deepof.hypermodels.html>`_
 * `deepof.annotation_utils (rule-based and supervised annotation auxiliary functions) <_generated/deepof.annotation_utils.html>`_
-* `deepof.model_utils (deep machine learning models' auxiliary functions) <_generated/deepof.model_utils.html>`_
+* `deepof.conditions (experimental condition helpers) <_generated/deepof.conditions.html>`_
+* `deepof.skeleton (custom labelling scheme and skeleton utilities) <_generated/deepof.skeleton.html>`_
+* `deepof.export_video (annotated video export utilities) <_generated/deepof.export_video.html>`_
 * `deepof.visuals (visualization functions) <_generated/deepof.visuals.html>`_
-* `deepof.post_hoc (post-hoc analysis functions) <_generated/deepof.post_hoc.html>`_
+* `deepof.post_hoc (post-hoc analysis and clustering functions) <_generated/deepof.post_hoc.html>`_
+* `deepof.clustering.models_new (PyTorch unsupervised models) <_generated/deepof.clustering.models_new.html>`_
+* `deepof.clustering.training (model training loops and configuration) <_generated/deepof.clustering.training.html>`_
+* `deepof.clustering.model_utils_new (embedding extraction, configs, and model utilities) <_generated/deepof.clustering.model_utils_new.html>`_
+* `deepof.clustering.teacher_model (multi-view regression and Turtle teacher utilities) <_generated/deepof.clustering.teacher_model.html>`_
+* `deepof.clustering.losses (contrastive and autoencoder loss functions) <_generated/deepof.clustering.losses.html>`_
+* `deepof.clustering.dataset (PyTorch dataset and HDF5 batch loaders) <_generated/deepof.clustering.dataset.html>`_
 
 Changelog
 =========
