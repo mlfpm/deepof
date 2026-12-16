@@ -1293,7 +1293,9 @@ def test_fit_contrastive_smoke(use_teacher, encoder_type, contrastive_window):
 
     train_loader, val_loader, adjacency, meta_info = _tiny_setup()
     common_cfg = deepof.clustering.model_utils_new.CommonFitCfg()
-    teacher_cfg = deepof.clustering.model_utils_new.TurtleTeacherCfg()
+    teacher_cfg = deepof.clustering.model_utils_new.TurtleTeacherCfg(
+        use_turtle_teacher=use_teacher, teacher_mode="turtle",
+    )
     contrastive_cfg = deepof.clustering.model_utils_new.ContrastiveCfg()
     writer = DummyWriter()
 
@@ -1369,7 +1371,7 @@ def test_continue_training(model_name, monkeypatch):
         common_cfg, teacher_cfg, contrastive_cfg = cfgs or (
             utils.CommonFitCfg(model_name=model_name, encoder_type="TCN", output_path=out_path, run=run, epochs=4,
                                latent_dim=4, n_components=4, diag_max_batches=1),
-            utils.TurtleTeacherCfg(), utils.ContrastiveCfg(contrastive_window=12),
+            utils.TurtleTeacherCfg(pca_edges_dim=2), utils.ContrastiveCfg(contrastive_window=12),
         )
 
         def step(model_, batch, ctx):
