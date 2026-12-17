@@ -715,8 +715,15 @@ def _process_animation_data(
     )
     confidence_indices = full_confidence_indices.copy()
 
-    # Reduce full embeddings to 2D UMAP
-    twoDim_embeddings = deepof.post_hoc.compute_UMAP(cur_embeddings, hard_counts, umap_random_state)
+    # Reduce full embeddings to 2D UMAP (fit on strided frames for long single-video trajectories)
+    fit_stride = max(1, cur_embeddings.shape[0] // 300)
+    twoDim_embeddings = deepof.post_hoc.compute_UMAP(
+        cur_embeddings,
+        hard_counts,
+        umap_random_state,
+        fit_stride=fit_stride,
+        min_dist=0.5 if fit_stride > 1 else 0.99,
+    )
     #twoDim_embeddings = reducers[1].fit_transform(reducers[0].fit_transform(cur_embeddings))
 
 

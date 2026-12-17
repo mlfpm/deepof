@@ -3733,34 +3733,40 @@ def compute_steady_state(
     return steady_states
 
 
-def compute_UMAP(embeddings, cluster_assignments, random_state=0):  # pragma: no cover
+def compute_UMAP(
+    embeddings,
+    cluster_assignments,
+    random_state=0,
+    fit_stride: int = 1,
+    min_dist: float = 0.99,
+):  # pragma: no cover
     """Compute UMAP embeddings for visualization purposes."""
-    
+
     # Check if clusters have collapsed
     assert np.unique(cluster_assignments).size > 1, "LDA could not be computed, as these soft_counts correspond to a collapsed model that only contains a single cluster!"
-    
+
     lda = LinearDiscriminantAnalysis(
         n_components=np.min([embeddings.shape[1], len(set(cluster_assignments)) - 1]),
     )
     concat_embeddings = lda.fit_transform(embeddings, cluster_assignments)
 
-    if random_state is None:
-        n_jobs=-1
-    else:
-        n_jobs=1
+    n_jobs = -1 if random_state is None else 1
 
-    reducers = umap.UMAP(
-        min_dist=0.99,
+    reducer = umap.UMAP(
+        min_dist=min_dist,
         n_components=2,
         random_state=random_state,
         n_jobs=n_jobs,
         transform_seed=random_state,
         init="random",
     )
-    
-    Z = reducers.fit_transform(concat_embeddings)
 
-    return Z
+    # Fitting UMAP on strided frames prevents stride-1 sliding-window continuity from dominating the k-NN graph
+    if fit_stride is not None and fit_stride > 1 and concat_embeddings.shape[0] // fit_stride >= 50:
+        reducer.fit(concat_embeddings[::fit_stride])
+        return reducer.transform(concat_embeddings)
+
+    return reducer.fit_transform(concat_embeddings)
 
 
 def align_deepof_kinematics_with_unsupervised_labels(

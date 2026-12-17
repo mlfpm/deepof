@@ -1238,3 +1238,51 @@ def test_mouse_in_roi_conjunction_and_multi_roi():
             deepof.utils.mouse_in_roi(tab, "B", "all", roi1, invert_roi=True, run_numba=use_numba),
             [False, True, True, True, True],
         )
+
+
+def test_plot_shap_swarm_multiclass_colorbar():
+    """Multi-class cluster='all' SHAP summary renders ordered 0..K-1 colorbar without a giant legend."""
+    coords = SimpleNamespace(_project_path=".", _project_name="tmp")
+    rng = np.random.default_rng(0)
+    data = pd.DataFrame(rng.normal(size=(40, 12)), columns=[f"feat_{i}" for i in range(12)])
+    shap_list = [rng.normal(scale=(k + 1) * 0.01, size=(40, 12)) for k in range(28)]
+
+    deepof.visuals.plot_shap_swarm_per_cluster(
+        coords, data, shap_list, cluster="all", max_display=8, save=False, show=False
+    )
+    fig = plt.gcf()
+    # Two axes: main barh axis + ordered Cluster colorbar axis, and zero legends
+    assert len(fig.axes) == 2
+    assert fig.axes[0].get_legend() is None
+    assert len(fig.axes[0].get_yticks()) == 8
+    assert fig.axes[1].get_ylabel() == "Cluster"
+    plt.close(fig)
+
+    # Also verify 3D ndarray SHAP input for both 'all' and single-cluster beeswarm
+    shap_3d = np.stack(shap_list, axis=2)
+    deepof.visuals.plot_shap_swarm_per_cluster(
+        coords, data, shap_3d, cluster="all", max_display=6, save=False, show=False
+    )
+    fig2 = plt.gcf()
+    assert len(fig2.axes) == 2 and len(fig2.axes[0].get_yticks()) == 6
+    plt.close(fig2)
+
+    deepof.visuals.plot_shap_swarm_per_cluster(
+        coords, data, shap_3d, cluster=0, max_display=6, save=False, show=False
+    )
+    plt.close(plt.gcf())
+
+
+def test_compute_umap_strided_determinism():
+    """Strided UMAP fit + transform is deterministic and handles continuous trajectories."""
+    import deepof.post_hoc
+
+    rng = np.random.default_rng(7)
+    n_frames = 700
+    labels = np.repeat(np.arange(7), n_frames // 7)
+    emb = rng.normal(scale=0.1, size=(n_frames, 8)) + np.eye(8)[labels] * 3.0
+
+    z1 = deepof.post_hoc.compute_UMAP(emb, labels, random_state=0, fit_stride=5, min_dist=0.5)
+    z2 = deepof.post_hoc.compute_UMAP(emb, labels, random_state=0, fit_stride=5, min_dist=0.5)
+    assert z1.shape == (n_frames, 2)
+    np.testing.assert_allclose(z1, z2)

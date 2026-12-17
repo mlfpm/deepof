@@ -24,7 +24,7 @@ import pandas as pd
 import seaborn as sns
 import shap
 from matplotlib.animation import FFMpegWriter, FuncAnimation
-from matplotlib.colors import LinearSegmentedColormap, ListedColormap
+from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, ListedColormap
 from matplotlib.patches import Patch
 from natsort import os_sorted
 from scipy.cluster.hierarchy import dendrogram, linkage
@@ -3964,17 +3964,60 @@ def plot_shap_swarm_per_cluster(
     """
     shap_vals = copy.deepcopy(shap_values)
 
+    if isinstance(shap_vals, np.ndarray) and shap_vals.ndim == 3:
+        shap_vals = [shap_vals[:, :, k] for k in range(shap_vals.shape[2])]
+
     if cluster != "all":
         shap_vals = shap_vals[cluster]
 
-    with deepof.utils._local_np_seed(random_state):
-        shap.summary_plot(
-            shap_vals,
-            data_to_explain,
-            max_display=max_display,
-            show=False,
-            feature_names=data_to_explain.columns,
-        )
+    if cluster == "all" and isinstance(shap_vals, list) and len(shap_vals) > 1:
+        # Ordered multi-class bar chart with a 0..K-1 cluster color axis (avoids SHAP legend overflow)
+        n_classes = len(shap_vals)
+        mean_abs = np.vstack([np.mean(np.abs(np.asarray(sv)), axis=0) for sv in shap_vals])
+        total_imp = mean_abs.sum(axis=0)
+        n_show = min(max_display, mean_abs.shape[1])
+        order = np.argsort(total_imp)[-n_show:]
+        labels = [str(col) for col in data_to_explain.columns[order]]
+
+        colors = plt.get_cmap("turbo")(np.linspace(0.05, 0.95, n_classes))
+        cmap = ListedColormap(colors)
+
+        fig, ax = plt.subplots(figsize=(8.0, max(3.5, 0.45 * n_show + 1.2)))
+        y_pos = np.arange(n_show)
+        left = np.zeros(n_show)
+        for cls_idx in range(n_classes):
+            vals = mean_abs[cls_idx, order]
+            ax.barh(y_pos, vals, left=left, height=0.72, color=colors[cls_idx], edgecolor="none")
+            left += vals
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(labels)
+        ax.set_ylim(-0.6, n_show - 0.4)
+        ax.set_xlabel("mean(|SHAP value|) (average impact on model output magnitude)")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        norm = BoundaryNorm(np.arange(n_classes + 1) - 0.5, n_classes)
+        sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+        sm.set_array([])
+        cbar = fig.colorbar(sm, ax=ax, pad=0.02, aspect=28)
+        cbar.set_label("Cluster")
+        tick_step = 1 if n_classes <= 15 else max(1, int(np.ceil(n_classes / 10)))
+        ticks = list(range(0, n_classes, tick_step))
+        if (n_classes - 1) not in ticks:
+            ticks.append(n_classes - 1)
+        cbar.set_ticks(ticks)
+        cbar.set_ticklabels([str(t) for t in ticks])
+        fig.tight_layout()
+    else:
+        with deepof.utils._local_np_seed(random_state):
+            shap.summary_plot(
+                shap_vals,
+                data_to_explain,
+                max_display=max_display,
+                show=False,
+                feature_names=data_to_explain.columns,
+            )
 
     if save:
         plt.savefig(
