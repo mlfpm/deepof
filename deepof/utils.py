@@ -11,6 +11,7 @@ import multiprocessing
 import os
 import warnings
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 from itertools import combinations, product
 from math import atan2, dist
@@ -1915,19 +1916,19 @@ def mouse_in_roi(tab, aid, in_roi_criterion, roi_polygons, invert_roi, run_numba
 
     Args:
         tab (dataTable): Datatable containing mouse tracking data.
-        aid (str): ainimal id of the mouse to check
-        in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse   
-        roi_polygon (np.ndarray): 2D numpy array containing the coordinats of the ROI
+        aid (str): animal id of the mouse to check
+        in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse.
+            All selected bodyparts must be inside an ROI for that frame to count as inside that ROI.
+        roi_polygons (np.ndarray or list): 2D numpy array (or list of arrays) containing the coordinates of the ROI(s).
+        invert_roi (bool): If True, invert the final mask (frames outside all given ROIs).
         run_numba (bool): Determines if numba versions of functions should be used (run faster but require initial compilation time on first run)
     Returns:
         mouse_in_polygon (np.ndarray): A boolean array indicating whether the mouse is inside the ROI.
     """
-    
-    
     if isinstance(in_roi_criterion, str):
         in_roi_criterion = [in_roi_criterion]
-    if not isinstance(roi_polygons, List):
-        roi_polygons=[roi_polygons]
+    if not isinstance(roi_polygons, list):
+        roi_polygons = [roi_polygons]
 
     if aid:
         if "all" in in_roi_criterion:
@@ -1935,25 +1936,29 @@ def mouse_in_roi(tab, aid, in_roi_criterion, roi_polygons, invert_roi, run_numba
         else:
             bodyparts = [f"{aid}_{bp}" for bp in in_roi_criterion]
     else:
-        bodyparts = tab.columns.get_level_values(0).unique() if "all" in in_roi_criterion else in_roi_criterion
+        bodyparts = list(tab.columns.get_level_values(0).unique()) if "all" in in_roi_criterion else list(in_roi_criterion)
 
     mask = np.zeros(len(tab), dtype=bool)
-    for roi_polygons in roi_polygons:
-        roi_polygons = np.asarray(roi_polygons)
-        
-        for bp in bodyparts:
-            # select only x,y for that bodypart and immediately go to numpy
-            pts = tab.loc[:, pd.IndexSlice[bp, ["x", "y"]]].to_numpy(copy=False)
-            pts = np.ascontiguousarray(pts)  # good for numba
+    if len(bodyparts) > 0:
+        for roi_poly in roi_polygons:
+            roi_poly = np.asarray(roi_poly)
+            roi_mask = np.ones(len(tab), dtype=bool)
 
-            if run_numba:
-                mask |= deepof.utils.point_in_polygon_numba(pts, roi_polygons)
-            else:
-                mask |= deepof.utils.point_in_polygon(pts, roi_polygons)
+            for bp in bodyparts:
+                # Select only x,y for that bodypart; require ALL criterion bodyparts inside the ROI
+                pts = tab.loc[:, pd.IndexSlice[bp, ["x", "y"]]].to_numpy(copy=False)
+                pts = np.ascontiguousarray(pts)  # good for numba
 
-        # to instead count if the specific bodyparts of the animal are NOT in the ROI
+                if run_numba:
+                    roi_mask &= deepof.utils.point_in_polygon_numba(pts, roi_poly)
+                else:
+                    roi_mask &= deepof.utils.point_in_polygon(pts, roi_poly)
+
+            mask |= roi_mask
+
+    # to instead count if the specific bodyparts of the animal are NOT in the ROI
     if invert_roi:
-        mask=np.invert(mask)
+        mask = np.invert(mask)
 
     return mask
 
@@ -2521,11 +2526,13 @@ def infer_column_types(df, animal_ids=None):
   
 
 # Body length (size normalization of the preprocessing): median Nose - Tail_base distance over the frames in which the
-# animal moves (Center speed >= BODY_LENGTH_MIN_SPEED mm/s), where a walking mouse is stretched; the share of resting,
-# curled or grooming frames, which differs between animals, does not change it. All frames if fewer than
-# BODY_LENGTH_MIN_FRAMES move (or without a Center speed column).
+# animal's backbone is fully visible (finite coordinates and unmasked if an imputation mask is present) and moves
+# (Center speed >= BODY_LENGTH_MIN_SPEED mm/s), where a walking mouse is stretched; sleeping, resting, curled, grooming
+# or occluded stretches do not distort it. In multi-video preprocessing, videos with fewer than BODY_LENGTH_MIN_FRAMES
+# such frames fall back to the cohort median of the reliable videos (or to all visible frames if none are reliable).
 BODY_LENGTH_MIN_SPEED = 50.0
 BODY_LENGTH_MIN_FRAMES = 100
+BODY_LENGTH_BACKBONE = ("Nose", "Spine_1", "Center", "Spine_2", "Tail_base")
 
 
 def _animal_ids_of_table(bodyparts, animal_ids) -> list:
@@ -2538,39 +2545,122 @@ def _animal_ids_of_table(bodyparts, animal_ids) -> list:
 
 
 def table_body_lengths(
-    df: pd.DataFrame, animal_ids=None, size_ref=("Nose", "Tail_base"), rows: Optional[np.ndarray] = None
-) -> Dict[str, float]:
+    df: pd.DataFrame,
+    animal_ids=None,
+    size_ref=("Nose", "Tail_base"),
+    rows: Optional[np.ndarray] = None,
+    return_reliable: bool = False,
+) -> Union[Dict[str, float], Tuple[Dict[str, float], Dict[str, bool]]]:
     """Body length per animal of one table ({animal id or "": length}, NaN if the size_ref body parts are missing):
-    median size_ref distance over the frames in rows (all if None) in which the animal moves (see
-    BODY_LENGTH_MIN_SPEED). The speed columns are the body part names (mm/s). Body part names match in any case (e.g.
-    "nose" / "tail_base" in CalMS21)."""
+    median size_ref distance over the frames in rows (all if None) in which all present backbone body parts are visible
+    (finite and not marked imputed) and the animal moves (see BODY_LENGTH_MIN_SPEED). Body part names match in any case
+    (e.g. "nose" / "tail_base" in CalMS21). When return_reliable=True, also returns {animal id or "": bool} indicating
+    whether at least BODY_LENGTH_MIN_FRAMES visible moving frames were available."""
     bodyparts = {c[0] for c in df.columns if isinstance(c, tuple) and len(c) == 2 and c[1] in ("x", "y")}
     part = {bp.lower(): bp for bp in bodyparts}
+    mask_parts = {c[0].lower(): c for c in df.columns if isinstance(c, tuple) and len(c) == 2 and c[1] == "mask"}
     speed = {c.lower(): c for c in df.columns if isinstance(c, str)}  # speed columns (not a MultiIndex level)
     use_rows = np.ones(len(df), bool) if rows is None else np.asarray(rows, bool)
     if len(use_rows) != len(df):
         raise ValueError(f"rows has {len(use_rows)} entries for a table of {len(df)} frames")
-    lengths = {}
+    lengths: Dict[str, float] = {}
+    reliable: Dict[str, bool] = {}
     for aid in _animal_ids_of_table(bodyparts, animal_ids):
         prefix = f"{aid}_" if aid else ""
         a, b = (part.get((prefix + p).lower(), prefix + p) for p in size_ref)
         if not all((p, c) in df.columns for p in (a, b) for c in ("x", "y")):
             lengths[aid or ""] = np.nan
+            reliable[aid or ""] = False
             continue
         # (frames, copies): a merged table can contain the same columns twice (e.g. positions as "speed" 0)
         column = lambda c: np.asarray(df[c], dtype=float).reshape(len(df), -1)
         d = np.hypot(column((a, "x")) - column((b, "x")), column((a, "y")) - column((b, "y")))
-        use = use_rows & np.isfinite(d).all(axis=1)
+        finite_ref = np.isfinite(d).all(axis=1)
+        use = use_rows & finite_ref
         if not use.any():  # no frame of rows (e.g. a video without any frame in frame_mask): all frames
-            use = np.isfinite(d).all(axis=1)
+            use = finite_ref
+
+        # Require all present backbone body parts to be finite (and unmasked if imputation masks exist)
+        backbone_parts = list(dict.fromkeys(
+            [a, b] + [part[(prefix + p).lower()] for p in BODY_LENGTH_BACKBONE if (prefix + p).lower() in part]
+        ))
+        backbone_visible = finite_ref.copy()
+        for bp in backbone_parts:
+            if (bp, "x") in df.columns and (bp, "y") in df.columns:
+                backbone_visible &= np.isfinite(column((bp, "x"))).all(axis=1) & np.isfinite(column((bp, "y"))).all(axis=1)
+            mask_col = mask_parts.get(bp.lower())
+            if mask_col is not None:
+                backbone_visible &= (column(mask_col) == 0).all(axis=1)
+
+        visible = use & backbone_visible
         centre = speed.get((prefix + "Center").lower())
+        is_reliable = False
         if centre is not None:
             with np.errstate(invalid="ignore"):
-                moving = use & (column(centre)[:, 0] >= BODY_LENGTH_MIN_SPEED)
+                moving = visible & (column(centre)[:, 0] >= BODY_LENGTH_MIN_SPEED)
             if moving.sum() >= BODY_LENGTH_MIN_FRAMES:
                 use = moving
-        lengths[aid or ""] = float(np.median(d[use])) if use.any() else np.nan
+                is_reliable = True
+            elif visible.any():
+                use = visible
+        else:
+            if visible.sum() >= BODY_LENGTH_MIN_FRAMES:
+                use = visible
+                is_reliable = True
+            elif visible.any():
+                use = visible
+
+        val = float(np.median(d[use])) if use.any() else np.nan
+        lengths[aid or ""] = val
+        reliable[aid or ""] = bool(is_reliable and np.isfinite(val) and val > 0)
+    if return_reliable:
+        return lengths, reliable
     return lengths
+
+
+def _resolve_cohort_body_lengths(
+    body_lengths: Dict[str, Dict[str, float]],
+    reliable_flags: Dict[str, Dict[str, bool]],
+) -> List[Tuple[str, str]]:
+    """Replace unreliable or missing per-video body lengths with the median of reliable videos in the cohort."""
+    reliable_by_aid: Dict[str, List[float]] = {}
+    pooled_reliable: List[float] = []
+    for key, lengths in body_lengths.items():
+        rel = reliable_flags.get(key) or {}
+        for aid, val in lengths.items():
+            if rel.get(aid) and np.isfinite(val) and val > 0:
+                reliable_by_aid.setdefault(aid, []).append(float(val))
+                pooled_reliable.append(float(val))
+    if not pooled_reliable:
+        return []
+    pooled_med = float(np.median(pooled_reliable))
+    replaced: List[Tuple[str, str]] = []
+    for key, lengths in body_lengths.items():
+        rel = reliable_flags.get(key) or {}
+        for aid, val in list(lengths.items()):
+            if not (rel.get(aid) and np.isfinite(val) and val > 0):
+                aid_vals = reliable_by_aid.get(aid)
+                lengths[aid] = float(np.median(aid_vals)) if aid_vals else pooled_med
+                replaced.append((key, aid))
+    return replaced
+
+
+def _stored_cohort_body_length(stored_lengths: Dict[str, Dict[str, float]], aid: str) -> Optional[float]:
+    """Median stored body length from global_scaler['body_length'] (preferring the matching animal id)."""
+    aid_vals, pooled_vals = [], []
+    for lengths in (stored_lengths or {}).values():
+        if not isinstance(lengths, dict):
+            continue
+        for a, val in lengths.items():
+            if val is not None and np.isfinite(val) and val > 0:
+                pooled_vals.append(float(val))
+                if a == aid:
+                    aid_vals.append(float(val))
+    if aid_vals:
+        return float(np.median(aid_vals))
+    if pooled_vals:
+        return float(np.median(pooled_vals))
+    return None
 
 
 def scale_table(
@@ -2841,6 +2931,7 @@ def _pp_pass1_collect_samples(
     mouse_size_normalization: bool = False,
     frame_mask: Optional[Dict[str, np.ndarray]] = None,
     coord_reference: Optional[str] = None,
+    desc: str = "Sampling",
 ):
     """Pass 1: samples (size-normalized, not standardized) for the global scalers, only from the frames of frame_mask
     (all if None), and the body length of every video (from the same frames). With coord_reference (body part), the
@@ -2851,14 +2942,97 @@ def _pp_pass1_collect_samples(
     ref_speed_cols, ref_dist_cols, ref_coord_cols = None, None, None
     valid_keys: List[str] = []
     body_lengths: Dict[str, Dict[str, float]] = {}
+    reliable_flags: Dict[str, Dict[str, bool]] = {}
+    deferred_keys: List[str] = []
+
+    def _collect_key_samples(tab_in: pd.DataFrame, rows_in: Optional[np.ndarray], key_lengths: Dict[str, float]):
+        nonlocal ref_speed_cols, ref_dist_cols, ref_coord_cols
+        # Only size normalization per video; the standardization is global (fitted on these samples), so a
+        # frame's value does not depend on the rest of its video
+        tab_local = deepof.utils.scale_table(
+            tab_in,
+            scale=scale,
+            animal_ids=animal_ids,
+            standardize=False,
+            log_distances=log_distances,
+            mouse_size_normalization=mouse_size_normalization,
+            body_lengths=key_lengths,
+        )
+
+        col_types = deepof.utils.infer_column_types(tab_local, animal_ids)
+
+        # samples_max=None (videos not cut): the scaler is still fitted on at most 227272 rows per video
+        candidates = np.arange(len(tab_local)) if rows_in is None else np.flatnonzero(rows_in)
+        n_take = min(samples_max if samples_max is not None else 227272, len(candidates))
+        if n_take > 0:
+            idx = rng.choice(candidates, size=n_take, replace=False)
+
+            # Speeds
+            if speed_standardize is not None and col_types["speeds"]:
+                ref_speed_cols = _section_standardize(
+                    tab_local=tab_local,
+                    samples=samples_speed,
+                    cols=col_types["speeds"],
+                    ref_cols=ref_speed_cols,
+                    idx=idx,
+                    mode=speed_standardize,
+                )
+
+            # Distances (preserve original: groupwise -> inner and intra separately)
+            if dist_standardize is not None and col_types["dists"]:
+                if dist_standardize == "per_column":
+                    ref_dist_cols = _section_standardize(
+                        tab_local=tab_local,
+                        samples=samples_dist,
+                        cols=col_types["dists"],
+                        ref_cols=ref_dist_cols,
+                        idx=idx,
+                        mode="per_column",
+                    )
+                else:  # groupwise
+                    if col_types["inner_dists"]:
+                        _section_standardize(
+                            tab_local=tab_local,
+                            samples=samples_inner,
+                            cols=col_types["inner_dists"],
+                            ref_cols=None,
+                            idx=idx,
+                            mode="groupwise",
+                        )
+                    if col_types["intra_dists"]:
+                        _section_standardize(
+                            tab_local=tab_local,
+                            samples=samples_intra,
+                            cols=col_types["intra_dists"],
+                            ref_cols=None,
+                            idx=idx,
+                            mode="groupwise",
+                        )
+
+            # Coordinates
+            coord_cols_local = [
+                c for c in tab_local.columns
+                if isinstance(c, tuple) and len(c) == 2 and c[1] in ("x", "y")
+            ]
+            if coord_standardize is not None and coord_cols_local:
+                ref_coord_cols = _section_standardize(
+                    tab_local=(tab_local if _reference_in(tab_local, coord_reference) is None
+                               else _centred_coords(tab_local, coord_cols_local, coord_reference)),
+                    samples=samples_coord,
+                    cols=coord_cols_local,
+                    ref_cols=ref_coord_cols,
+                    idx=idx,
+                    mode=coord_standardize,
+                )
 
     with tqdm(
         total=len(keys_list),
-        desc=f"{'Sampling':<{PROGRESS_BAR_FIXED_WIDTH}}",
+        desc=f"{desc:<{PROGRESS_BAR_FIXED_WIDTH}}",
         unit="table",
     ) as pbar:
         for key in keys_list:
-            tab = _pp_load_and_prepare_table(table_dict, key, bin_info[key])
+            full_tab = get_dt(table_dict, key)
+            tab = full_tab.iloc[bin_info[key]]
 
             if tab.isna().all().all():
                 pbar.update()
@@ -2873,86 +3047,33 @@ def _pp_pass1_collect_samples(
 
             if scale and pretrained_scaler is None:
                 rows = _fit_rows(frame_mask, key, bin_info[key])
-                body_lengths[key] = table_body_lengths(tab, animal_ids, rows=rows)
-                # Only size normalization per video; the standardization is global (fitted on these samples), so a
-                # frame's value does not depend on the rest of its video
-                tab_local = deepof.utils.scale_table(
-                    tab,
-                    scale=scale,
-                    animal_ids=animal_ids,
-                    standardize=False,
-                    log_distances=log_distances,
-                    mouse_size_normalization=mouse_size_normalization,
-                    body_lengths=body_lengths[key],
+                # Estimate physical body length across the full video (respecting frame_mask if given) using only
+                # frames where the full backbone is visible and moving, so short time bins or sleeping/occluded
+                # stretches do not distort size normalization
+                full_rows = None if frame_mask is None else np.asarray(frame_mask[key], bool)
+                body_lengths[key], reliable_flags[key] = table_body_lengths(
+                    full_tab, animal_ids, rows=full_rows, return_reliable=True
                 )
-
-                col_types = deepof.utils.infer_column_types(tab_local, animal_ids)
-
-                # samples_max=None (videos not cut): the scaler is still fitted on at most 227272 rows per video
-                candidates = np.arange(len(tab_local)) if rows is None else np.flatnonzero(rows)
-                n_take = min(samples_max if samples_max is not None else 227272, len(candidates))
-                if n_take > 0:
-                    idx = rng.choice(candidates, size=n_take, replace=False)
-
-                    # Speeds
-                    if speed_standardize is not None and col_types["speeds"]:
-                        ref_speed_cols = _section_standardize(
-                            tab_local=tab_local,
-                            samples=samples_speed,
-                            cols=col_types["speeds"],
-                            ref_cols=ref_speed_cols,
-                            idx=idx,
-                            mode=speed_standardize,
-                        )
-
-                    # Distances (preserve original: groupwise -> inner and intra separately)
-                    if dist_standardize is not None and col_types["dists"]:
-                        if dist_standardize == "per_column":
-                            ref_dist_cols = _section_standardize(
-                                tab_local=tab_local,
-                                samples=samples_dist,
-                                cols=col_types["dists"],
-                                ref_cols=ref_dist_cols,
-                                idx=idx,
-                                mode="per_column",
-                            )
-                        else:  # groupwise
-                            if col_types["inner_dists"]:
-                                _section_standardize(
-                                    tab_local=tab_local,
-                                    samples=samples_inner,
-                                    cols=col_types["inner_dists"],
-                                    ref_cols=None,
-                                    idx=idx,
-                                    mode="groupwise",
-                                )
-                            if col_types["intra_dists"]:
-                                _section_standardize(
-                                    tab_local=tab_local,
-                                    samples=samples_intra,
-                                    cols=col_types["intra_dists"],
-                                    ref_cols=None,
-                                    idx=idx,
-                                    mode="groupwise",
-                                )
-
-                    # Coordinates
-                    coord_cols_local = [
-                        c for c in tab_local.columns
-                        if isinstance(c, tuple) and len(c) == 2 and c[1] in ("x", "y")
-                    ]
-                    if coord_standardize is not None and coord_cols_local:
-                        ref_coord_cols = _section_standardize(
-                            tab_local=(tab_local if _reference_in(tab_local, coord_reference) is None
-                                       else _centred_coords(tab_local, coord_cols_local, coord_reference)),
-                            samples=samples_coord,
-                            cols=coord_cols_local,
-                            ref_cols=ref_coord_cols,
-                            idx=idx,
-                            mode=coord_standardize,
-                        )
+                if all(reliable_flags[key].values()):
+                    _collect_key_samples(tab, rows, body_lengths[key])
+                else:
+                    deferred_keys.append(key)
 
             pbar.update()
+
+    if deferred_keys:
+        replaced = _resolve_cohort_body_lengths(body_lengths, reliable_flags)
+        if replaced:
+            affected = sorted({k for k, _ in replaced})
+            preview = ", ".join(affected[:5]) + (f" (+{len(affected) - 5} more)" if len(affected) > 5 else "")
+            print(
+                f"\033[33mInfo! Fewer than {BODY_LENGTH_MIN_FRAMES} visible moving frames for body-length estimation "
+                f"in {preview}; using cohort median body length.\033[0m"
+            )
+        for key in deferred_keys:
+            tab = _pp_filter_low_variance(_pp_load_and_prepare_table(table_dict, key, bin_info[key]), filter_low_variance)
+            rows = _fit_rows(frame_mask, key, bin_info[key])
+            _collect_key_samples(tab, rows, body_lengths[key])
 
     samples = {
         "speed": samples_speed,
@@ -3122,6 +3243,7 @@ def _pp_pass2_scale_and_save(
     save_as_paths: bool,
     frame_mask: Optional[Dict[str, np.ndarray]] = None,
     coord_reference: Optional[str] = None,
+    desc: str = "Scaling",
 ):
     """
     Pass 2: Apply scaling + clipping/interpolation + angle reattachment + saving. Body lengths from the global scaler
@@ -3133,11 +3255,12 @@ def _pp_pass2_scale_and_save(
 
     with tqdm(
         total=len(valid_keys),
-        desc=f"{'Scaling':<{PROGRESS_BAR_FIXED_WIDTH}}",
+        desc=f"{desc:<{PROGRESS_BAR_FIXED_WIDTH}}",
         unit="table",
     ) as pbar:
         for key in valid_keys:
-            tab = _pp_load_and_prepare_table(table_dict, key, bin_info[key])
+            full_tab = get_dt(table_dict, key)
+            tab = full_tab.iloc[bin_info[key]]
             orig_cols = tab.columns
 
             col_types = infer_column_types(tab, animal_ids)
@@ -3153,7 +3276,15 @@ def _pp_pass2_scale_and_save(
             if scale:
                 lengths = stored_lengths.get(key)
                 if lengths is None:
-                    lengths = table_body_lengths(tab, animal_ids, rows=_fit_rows(frame_mask, key, bin_info[key]))
+                    full_rows = None if frame_mask is None else np.asarray(frame_mask[key], bool)
+                    lengths, rel = table_body_lengths(
+                        full_tab, animal_ids, rows=full_rows, return_reliable=True
+                    )
+                    for aid, ok in rel.items():
+                        if not ok:
+                            fallback = _stored_cohort_body_length(stored_lengths, aid)
+                            if fallback is not None:
+                                lengths[aid] = fallback
                 tab_local = scale_table(
                     tab,
                     scale=scale,
@@ -4900,3 +5031,17 @@ def social_context_features(
     elif absent_partner == "zero":
         values[absent] = 0.0
     return values, names
+
+
+@contextmanager
+def _local_np_seed(seed: Optional[int]):
+    """Temporarily set the global NumPy RNG seed and restore prior state on exit."""
+    if seed is None:
+        yield
+        return
+    state = np.random.get_state()
+    np.random.seed(seed)
+    try:
+        yield
+    finally:
+        np.random.set_state(state)

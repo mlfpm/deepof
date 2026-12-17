@@ -1032,6 +1032,70 @@ def test_get_graph_dataset_per_animal():
     assert all(np.array_equal(a, b) for k in plain.keys() for a, b in zip(get_dt(plain, k), get_dt(flagged, k)))
 
 
+def test_get_graph_dataset_per_animal_very_large_project(tmp_path):
+    # Disk-backed (return_as_paths=True / very_large_project=True) per-animal datasets must:
+    # - default to per_animal=True on multi-animal projects
+    # - store separate DuckDB tables per animal without overwriting or using "::" in file paths
+    # - match the in-memory per-animal dataset (nodes, edges, angles, kinematics, social context)
+    # - produce valid Windows-safe DuckDB paths for per-animal soft-count writers
+    get_dt = deepof.data_loading.get_dt
+    kwargs = dict(center="Center", align="Spine_1", window_size=10, window_step=5, test_videos=1,
+                  include_angles=True, include_kinematics=True, align_per_window=True, coord_standardize="groupwise")
+    mem_proj = create_project("test_multi_topview", animal_ids=["B", "W"])
+    (mem_tr, mem_te), mem_meta, mem_adj, _, _ = mem_proj.get_graph_dataset(**kwargs)
+
+    vlp_builder = deepof.data.Project(
+        project_path=str(tmp_path),
+        video_path=os.path.join(".", "tests", "test_examples", "test_multi_topview", "Videos"),
+        table_path=os.path.join(".", "tests", "test_examples", "test_multi_topview", "Tables"),
+        project_name="test_vlp_per_animal",
+        arena="circular-autodetect",
+        animal_ids=["B", "W"],
+        video_format=".mp4",
+        table_format=".h5",
+        video_scale="380 mm",
+    )
+    vlp_builder.very_large_project = True
+    vlp_proj = vlp_builder.create(force=True, test=True)
+    (vlp_tr, vlp_te), vlp_meta, vlp_adj, vlp_tabs, vlp_scaler = vlp_proj.get_graph_dataset(**kwargs)
+
+    assert vlp_meta["per_animal"] is True and vlp_meta["animal_ids"] == ["B", "W"]
+    assert np.array_equal(mem_adj, vlp_adj)
+    assert list(vlp_tr.keys()) == list(mem_tr.keys()) and list(vlp_te.keys()) == list(mem_te.keys())
+    assert vlp_meta["social_nodes"] == mem_meta["social_nodes"] == 6
+    assert list(vlp_meta["angle_columns"]) == list(mem_meta["angle_columns"])
+    assert list(vlp_meta["kinematics_columns"]) == list(mem_meta["kinematics_columns"])
+
+    # Disk entries must be distinct DuckDB pointers per animal (no overwrite, no "::" in path)
+    tr_entries = {k: dict.__getitem__(vlp_tr, k) for k in vlp_tr.keys()}
+    assert all(isinstance(e, dict) and "duckdb_file" in e for e in tr_entries.values())
+    assert len({(e["duckdb_file"], e["table"]) for e in tr_entries.values()}) == len(tr_entries)
+    assert all("::" not in e["duckdb_file"] and "::" not in e["table"] for e in tr_entries.values())
+
+    tab_entries = [(dict.__getitem__(vlp_tabs[a], k)["duckdb_file"], dict.__getitem__(vlp_tabs[a], k)["table"])
+                   for a in ("B", "W") for k in vlp_tabs[a].keys()]
+    assert len(set(tab_entries)) == len(tab_entries)
+
+    # Numerical match vs in-memory dataset (DuckDB stores float32)
+    for (vlp_split, mem_split) in ((vlp_tr, mem_tr), (vlp_te, mem_te)):
+        for k in mem_split.keys():
+            for arr_v, arr_m in zip(get_dt(vlp_split, k), get_dt(mem_split, k)):
+                assert arr_v.shape == arr_m.shape
+                assert np.allclose(arr_v, arr_m, atol=1e-4, rtol=1e-4, equal_nan=True)
+
+    # Per-animal soft-count DuckDB path helper avoids "::" and separates animals cleanly
+    from deepof.post_hoc import _per_animal_table_path
+    tables_root = os.path.join(str(tmp_path), "test_vlp_per_animal", "Tables")
+    p_b = _per_animal_table_path(tables_root, "test::B", "soft_counts_msmpcca_all", ensure_dir=True)
+    p_w = _per_animal_table_path(tables_root, "test::W", "soft_counts_msmpcca_all", ensure_dir=True)
+    assert p_b != p_w and "::" not in p_b and "::" not in p_w
+    e_b = deepof.data_loading.save_dt(np.ones((5, 3), dtype=np.float32), p_b, True)
+    e_w = deepof.data_loading.save_dt(np.full((5, 3), 2.0, dtype=np.float32), p_w, True)
+    assert e_b["table"] != e_w["table"]
+    assert np.allclose(get_dt({"k": e_b}, "k"), 1.0)
+    assert np.allclose(get_dt({"k": e_w}, "k"), 2.0)
+
+
 def test_rebase_duckdb_paths():
     # project created on Windows from its parent folder, then loaded elsewhere (e.g. on a Linux cluster)
     tables = {"A1": {"duckdb_file": ".\proj\Tables\A1\database.duckdb", "table": "A1"},

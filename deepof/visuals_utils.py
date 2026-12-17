@@ -533,8 +533,7 @@ def _preprocess_embedding_evaluation(
             alignment_mode=alignment_mode,  
         )
 
-        np.random.seed(seed=random_state)
-        sample_ids = np.random.choice(
+        sample_ids = np.random.default_rng(random_state).choice(
             range(current_emb.shape[0]), np.min([current_emb.shape[0], 1000]), replace=False,
         )
 
@@ -3489,18 +3488,17 @@ def plot_cluster_statistics(
 
     # Overlay individual animal points
     if show_points:
-        np.random.seed(random_state)  # reproducible jitter
-        for cl_idx, cl in enumerate(clusters):
-            for cond_idx, cond in enumerate(conditions):
-                vals = animal_props.loc[animal_props[exp_condition] == cond, cl]
-                jitter = np.random.uniform(-width*0.4, width*0.4, size=len(vals))
-                ax.scatter(
-                    x[cl_idx] + offsets[cond_idx] + jitter,
-                    vals,
-                    color='black', alpha=0.4, s=12,
-                    linewidth=0.5, edgecolor='none', zorder=5,
-                )
-        np.random.seed(None)
+        with deepof.utils._local_np_seed(random_state):  # reproducible jitter
+            for cl_idx, cl in enumerate(clusters):
+                for cond_idx, cond in enumerate(conditions):
+                    vals = animal_props.loc[animal_props[exp_condition] == cond, cl]
+                    jitter = np.random.uniform(-width*0.4, width*0.4, size=len(vals))
+                    ax.scatter(
+                        x[cl_idx] + offsets[cond_idx] + jitter,
+                        vals,
+                        color='black', alpha=0.4, s=12,
+                        linewidth=0.5, edgecolor='none', zorder=5,
+                    )
 
     # Annotate significance stars above each cluster
     def stars_from_p(p):

@@ -67,7 +67,7 @@ class DataManager:
             try:
                 return db.connect(db_path)
             except db.IOException as e:
-                locked = any(m in str(e) for m in ("Conflicting lock", "Could not set lock", "already open in"))
+                locked = any(m in str(e) for m in ("Conflicting lock", "Could not set lock", "already open in", "being used by another process"))
                 if not locked or time.monotonic() > deadline:
                     raise
                 time.sleep(random.uniform(0.5, 2.0))
@@ -391,9 +391,9 @@ class DataManager:
             elif isinstance(col, str):
                 match = tuple_pattern.match(col)
                 if match:
-                    parts = [x.strip().strip("'") for x in match.group(1).split(",")]
-                    if len(parts) == 2:
-                        parsed_cols.append((parts[0], parts[1]))
+                    parts = [x.strip().strip("'").strip('"') for x in match.group(1).split(",")]
+                    if len(parts) in (2, 3):
+                        parsed_cols.append(tuple(parts))
                         continue
                 parsed_cols.append(col)
             else:
@@ -408,7 +408,7 @@ class DataManager:
         if is_multiindex:
             df.columns = pd.MultiIndex.from_tuples(parsed_cols)
         else:
-            df.columns = parsed_cols
+            df.columns = pd.Index(parsed_cols, tupleize_cols=False)
 
         return df
 

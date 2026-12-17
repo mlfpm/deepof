@@ -261,6 +261,73 @@ def test_scale_table_single_animal_body_length():
     assert deepof.utils.table_body_lengths(lower, [""]) == {"": 80.0}
 
 
+def test_body_length_backbone_visibility_and_cohort_fallback():
+    """Body length requires full visible moving backbone, uses full video across time bins, and falls back to cohort median."""
+    def _make_video(segments, with_mask=False):
+        rows = []
+        for n, length, speed, spine_nan, spine_masked in segments:
+            for _ in range(n):
+                r = {
+                    ("Nose", "x"): length, ("Nose", "y"): 0.0,
+                    ("Spine_1", "x"): np.nan if spine_nan else 20.0, ("Spine_1", "y"): 0.0,
+                    ("Center", "x"): 10.0, ("Center", "y"): 0.0,
+                    ("Tail_base", "x"): 0.0, ("Tail_base", "y"): 0.0,
+                    "Nose": speed, "Spine_1": speed, "Center": speed, "Tail_base": speed,
+                    ("Center", "Spine_1"): 10.0, ("Center", "Tail_base"): 10.0,
+                }
+                if with_mask:
+                    for bp in ("Nose", "Spine_1", "Center", "Tail_base"):
+                        r[(bp, "mask")] = 1.0 if (bp == "Spine_1" and spine_masked) else 0.0
+                rows.append(r)
+        df = pd.DataFrame(rows)
+        df.columns = pd.Index(list(rows[0]), tupleize_cols=False)
+        return df
+
+    # 1. Occluded/NaN spine frames (even when moving with distorted Nose-Tail_base=140) are excluded
+    tab_occ = _make_video([
+        (150, 140.0, 100.0, True, False),   # Spine_1 NaN -> excluded
+        (150, 80.0, 100.0, False, False),   # full backbone visible & moving -> kept
+        (200, 45.0, 0.0, False, False),     # resting -> excluded
+    ])
+    bl, rel = deepof.utils.table_body_lengths(tab_occ, [""], return_reliable=True)
+    assert bl == {"": 80.0} and rel == {"": True}
+
+    # 2. Imputation-masked backbone frames (mask==1) are also excluded
+    tab_masked = _make_video([
+        (150, 140.0, 100.0, False, True),   # Spine_1 imputed -> excluded
+        (150, 82.0, 100.0, False, False),   # visible & moving -> kept
+    ], with_mask=True)
+    bl, rel = deepof.utils.table_body_lengths(tab_masked, [""], return_reliable=True)
+    assert bl == {"": 82.0} and rel == {"": True}
+
+    # 3. Short time bin (only resting frames in bin) still uses full video for body length;
+    #    entirely sleeping video falls back to the cohort median of reliable videos
+    vid_active = _make_video([(200, 80.0, 100.0, False, False), (200, 45.0, 0.0, False, False)])
+    vid_active2 = _make_video([(200, 84.0, 100.0, False, False), (200, 50.0, 0.0, False, False)])
+    vid_sleeping = _make_video([(400, 45.0, 0.0, False, False)])  # 0 moving frames in entire video
+    td = {"v1": vid_active, "v2": vid_active2, "v_sleep": vid_sleeping}
+    # Bin covers ONLY the resting tail [200..399] of v1/v2 (like big_data's 1-minute bin)
+    bin_info = {k: np.arange(200, 400) for k in td}
+    _, _, _, body_lengths = deepof.utils._pp_pass1_collect_samples(
+        td,
+        keys_list=["v1", "v2", "v_sleep"],
+        animal_ids=[""],
+        bin_info=bin_info,
+        samples_max=100,
+        scale="standard",
+        pretrained_scaler=None,
+        filter_low_variance=False,
+        dist_standardize="groupwise",
+        speed_standardize="groupwise",
+        coord_standardize="groupwise",
+        log_distances=True,
+    )
+    assert body_lengths["v1"][""] == 80.0
+    assert body_lengths["v2"][""] == 84.0
+    assert body_lengths["v_sleep"][""] == 82.0  # cohort median of [80.0, 84.0], NOT curled 45.0!
+    assert deepof.utils._stored_cohort_body_length(body_lengths, "") == 82.0
+
+
 @settings(deadline=None)
 @given(
     data=arrays(

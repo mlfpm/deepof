@@ -13,6 +13,7 @@ import string
 import random
 
 import cv2
+import matplotlib.pyplot as plt
 import pytest
 
 import numpy as np
@@ -29,6 +30,7 @@ import warnings
 import deepof.data
 import deepof.export_video
 import deepof.utils
+import deepof.visuals
 import deepof.visuals_utils
 from deepof.data import TableDict
 from deepof.visuals_utils import (
@@ -1144,3 +1146,95 @@ def test_output_annotated_video(tmp_path):
     size = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
     assert count == 20 and size == (200, 150)
+
+
+def test_visuals_preserve_global_np_rng_and_are_deterministic():
+    """Plotting helpers keep caller's global NumPy RNG intact and produce identical coordinates across runs."""
+    coords = create_project(
+        exp_conditions={"test": pd.DataFrame({"CSDS": ["a"]}), "test2": pd.DataFrame({"CSDS": ["b"]})}
+    )
+    keys = list(coords._tables.keys())
+    emb = random_embeddings(keys, 95, 4)
+    sc = random_soft_counts(keys, 95, 3)
+
+    np.random.seed(123)
+    expected_next = np.random.random()
+
+    np.random.seed(123)
+    fig, axes = plt.subplots(2, 2, figsize=(8, 8))
+    deepof.visuals.plot_enrichment(
+        coords, embeddings=emb, soft_counts=sc, exp_condition="CSDS", add_stats=False, ax=axes[0, 0]
+    )
+    deepof.visuals.plot_stationary_entropy(
+        coords, embeddings=emb, soft_counts=sc, exp_condition="CSDS", add_stats=False, ax=axes[0, 1]
+    )
+    deepof.visuals.plot_embeddings(
+        coords, embeddings=emb, soft_counts=sc, samples=20, umap_random_state=0, ax=axes[1, 0]
+    )
+    deepof.visuals.plot_transitions(coords, soft_counts=sc, visualization="networks", ax=[axes[1, 1]])
+    after_plots = np.random.random()
+    assert after_plots == expected_next
+
+    # Re-run after scrambling global RNG and verify identical stripplot jitter, UMAP scatter, and spring_layout positions
+    np.random.seed(999)
+    fig2, axes2 = plt.subplots(2, 2, figsize=(8, 8))
+    deepof.visuals.plot_enrichment(
+        coords, embeddings=emb, soft_counts=sc, exp_condition="CSDS", add_stats=False, ax=axes2[0, 0]
+    )
+    deepof.visuals.plot_stationary_entropy(
+        coords, embeddings=emb, soft_counts=sc, exp_condition="CSDS", add_stats=False, ax=axes2[0, 1]
+    )
+    deepof.visuals.plot_embeddings(
+        coords, embeddings=emb, soft_counts=sc, samples=20, umap_random_state=0, ax=axes2[1, 0]
+    )
+    deepof.visuals.plot_transitions(coords, soft_counts=sc, visualization="networks", ax=[axes2[1, 1]])
+
+    for ax_a, ax_b in zip(axes.flat, axes2.flat):
+        assert len(ax_a.collections) == len(ax_b.collections)
+        for col_a, col_b in zip(ax_a.collections, ax_b.collections):
+            np.testing.assert_allclose(np.asarray(col_a.get_offsets()), np.asarray(col_b.get_offsets()))
+    plt.close(fig)
+    plt.close(fig2)
+
+
+def test_mouse_in_roi_conjunction_and_multi_roi():
+    """All criterion bodyparts must lie inside the same ROI, while multiple ROIs combine via OR."""
+    cols = pd.MultiIndex.from_product([["B_Nose", "B_Center", "B_Tail"], ["x", "y"]])
+    # Frame 0: all in roi1; Frame 1: only Nose in roi1 (Center outside);
+    # Frame 2: Nose in roi1, Center & Tail in roi2 (split across ROIs);
+    # Frame 3: all in roi2; Frame 4: none in any ROI.
+    data = np.array([
+        [1.0, 1.0, 2.0, 2.0, 3.0, 3.0],
+        [2.0, 2.0, 20.0, 20.0, 25.0, 25.0],
+        [2.0, 2.0, 102.0, 102.0, 103.0, 103.0],
+        [101.0, 101.0, 102.0, 102.0, 103.0, 103.0],
+        [50.0, 50.0, 51.0, 51.0, 52.0, 52.0],
+    ])
+    tab = pd.DataFrame(data, columns=cols)
+    roi1 = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+    roi2 = np.array([[100.0, 100.0], [110.0, 100.0], [110.0, 110.0], [100.0, 110.0]])
+
+    for use_numba in (False, True):
+        # Single ROI with Center vs Nose+Center vs "all"
+        np.testing.assert_array_equal(
+            deepof.utils.mouse_in_roi(tab, "B", "Center", roi1, invert_roi=False, run_numba=use_numba),
+            [True, False, False, False, False],
+        )
+        np.testing.assert_array_equal(
+            deepof.utils.mouse_in_roi(tab, "B", ["Nose", "Center"], roi1, invert_roi=False, run_numba=use_numba),
+            [True, False, False, False, False],
+        )
+        np.testing.assert_array_equal(
+            deepof.utils.mouse_in_roi(tab, "B", "all", roi1, invert_roi=False, run_numba=use_numba),
+            [True, False, False, False, False],
+        )
+        # Multiple ROIs: frame 2 has Nose in roi1 & Center+Tail in roi2, so it must NOT match [roi1, roi2] with "all"
+        np.testing.assert_array_equal(
+            deepof.utils.mouse_in_roi(tab, "B", "all", [roi1, roi2], invert_roi=False, run_numba=use_numba),
+            [True, False, False, True, False],
+        )
+        # Inverted single ROI: frames where not all bodyparts are in roi1
+        np.testing.assert_array_equal(
+            deepof.utils.mouse_in_roi(tab, "B", "all", roi1, invert_roi=True, run_numba=use_numba),
+            [False, True, True, True, True],
+        )

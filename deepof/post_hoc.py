@@ -363,7 +363,9 @@ def get_contrastive_soft_counts(
             log_emiss = log_emiss + float(prior_weight) * np.log(np.maximum(P.astype(np.float64), eps))
 
         cur_soft_counts = _forward_backward(log_emiss, log_A, log_pi)
-        table_path_key = os.path.join(table_path, str(key), f"{str(key)}_soft_counts")
+        table_path_key = _per_animal_table_path(
+            table_path, key, "soft_counts", ensure_dir=bool(coordinates._very_large_project)
+        )
         soft_counts_out[str(key)] = deepof.utils.save_dt(cur_soft_counts, table_path_key, coordinates._very_large_project)
 
     soft_counts_out = deepof.data.TableDict(
@@ -375,6 +377,20 @@ def get_contrastive_soft_counts(
 
     return soft_counts_out
 
+
+
+def _per_animal_table_path(table_path: str, key: str, suffix: str, ensure_dir: bool = False) -> str:
+    """Build a DuckDB table path under <table_path>/<video>/... safely handling '<video>::<animal>' keys."""
+    key_str = str(key)
+    sep = deepof.data.PER_ANIMAL_SEP
+    if sep in key_str:
+        video, animal = key_str.rsplit(sep, 1)
+        out_path = os.path.join(table_path, video, f"{video}_{animal}_{suffix}")
+    else:
+        out_path = os.path.join(table_path, key_str, f"{key_str}_{suffix}")
+    if ensure_dir:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    return out_path
 
 
 def _cache_embeddings(
@@ -1053,8 +1069,9 @@ def get_contrastive_soft_counts_gmm(
             P = P / np.maximum(rs, 1e-12)
 
             gate_tag = _gate_to_tag(gate)
-            table_path_key = os.path.join(
-                table_path, key, f"{key}_soft_counts_gmm_{gate_tag}{table_suffix}"
+            table_path_key = _per_animal_table_path(
+                table_path, key, f"soft_counts_gmm_{gate_tag}{table_suffix}",
+                ensure_dir=bool(coordinates._very_large_project),
             )
             soft_counts_out_by_gate[gate][key] = deepof.utils.save_dt(
                 P, table_path_key, coordinates._very_large_project
@@ -2152,8 +2169,9 @@ def get_contrastive_soft_counts_msm_pcca(
                 suffix = "_bins" + "-".join(str(b) for b in keep_bins)
                 if do_drop:
                     suffix += "_dropped"
-            table_path_key = os.path.join(
-                table_path, key, f"{key}_soft_counts_msmpcca_{gate_tag}{suffix}{table_suffix}"
+            table_path_key = _per_animal_table_path(
+                table_path, key, f"soft_counts_msmpcca_{gate_tag}{suffix}{table_suffix}",
+                ensure_dir=bool(coordinates._very_large_project),
             )
             soft_counts_out_by_gate[gate][key] = deepof.utils.save_dt(
                 P, table_path_key, coordinates._very_large_project
@@ -2692,8 +2710,9 @@ def get_contrastive_soft_counts_consensus(
             ok = lab >= 0
             if np.any(ok):
                 onehot[ok] = eye_k[lab[ok]]
-            table_path_key = os.path.join(
-                table_path, key, f"{key}_soft_counts_consensus_{gate_tag}{table_suffix}"
+            table_path_key = _per_animal_table_path(
+                table_path, key, f"soft_counts_consensus_{gate_tag}{table_suffix}",
+                ensure_dir=bool(coordinates._very_large_project),
             )
             out_tables[key] = deepof.utils.save_dt(
                 onehot, table_path_key, coordinates._very_large_project
@@ -3152,7 +3171,7 @@ def get_time_on_cluster(
     if reduce_dim:
 
         agg_pipeline = Pipeline(
-            [("PCA", PCA(n_components=2)), ("scaler", StandardScaler())]
+            [("PCA", PCA(n_components=2, random_state=0)), ("scaler", StandardScaler())]
         )
 
         counter_df = pd.DataFrame(
@@ -3265,7 +3284,7 @@ def get_aggregated_embedding(
     
     if reduce_dim:
         agg_pipeline = Pipeline(
-            [("PCA", PCA(n_components=2)), ("scaler", StandardScaler())]
+            [("PCA", PCA(n_components=2, random_state=0)), ("scaler", StandardScaler())]
         )
 
         agg_embedding_clean = pd.DataFrame(
@@ -3931,6 +3950,7 @@ def annotate_time_chunks(
     include_angles: bool = True,
     include_areas: bool = True,
     aggregate: str = "mean",
+    random_state: Optional[int] = 0,
 ):
     """Annotate time chunks produced after change-point detection using the unsupervised pipeline.
 
@@ -3950,6 +3970,7 @@ def annotate_time_chunks(
         include_angles (bool): Whether to include angles in the alignment. kin_derivative is taken into account.
         include_areas (bool): Whether to include areas in the alignment. kin_derivative is taken into account.
         aggregate (str): aggregation mode. Can be either "mean" (computationally cheapest), just use the average per feature, or "seglearn" which runs a thorough feature extraction and selection pipeline on each time series.
+        random_state (int, optional): random seed used when subsampling chunks. Defaults to 0.
 
     Returns:
         A dataframe of kinematic features, of shape chunks by features.
@@ -4038,7 +4059,7 @@ def annotate_time_chunks(
     if samples is not None:
         samples = np.minimum(samples, sampled_features.shape[0])
 
-        random_idcs = np.random.choice(
+        random_idcs = np.random.default_rng(random_state).choice(
             range(sampled_features.shape[0]), samples, replace=False
         )
 
@@ -4106,6 +4127,7 @@ def train_supervised_cluster_detectors(
     bin_info: dict,
     n_folds: int = None,
     verbose: int = 1,
+    random_state: int = 42,
 ):  # pragma: no cover
     """Train supervised models to detect clusters from kinematic features.
 
@@ -4115,6 +4137,7 @@ def train_supervised_cluster_detectors(
         bin_info (dict): A dictionary containing start and end positions or indices of all sections for given embeddings
         n_folds (int): number of folds for cross validation. If None (default) leave-one-experiment-out CV is used.
         verbose (int): verbosity level. Must be an integer between 0 (nothing printed) and 3 (all is printed).
+        random_state (int): random seed passed to CatBoostClassifier and SimpleSMOTE. Defaults to 42.
 
     Returns:
         full_cluster_clf (imblearn.pipeline.Pipeline): trained supervised model on the full dataset, mapping chunk stats to cluster assignments. Useful to run the SHAP explainability pipeline.
@@ -4129,8 +4152,12 @@ def train_supervised_cluster_detectors(
         [
             ("normalization", StandardScaler()),
             ("classifier", ResampledClassifier(
-                estimator=CatBoostClassifier(verbose=(verbose > 2)),
-                resampler=SimpleSMOTE(random_state=42),
+                estimator=CatBoostClassifier(
+                    verbose=(verbose > 2),
+                    allow_writing_files=False,
+                    random_seed=random_state,
+                ),
+                resampler=SimpleSMOTE(random_state=random_state),
             )),
         ]
     )
@@ -4157,8 +4184,12 @@ def train_supervised_cluster_detectors(
         [
             ("normalization", StandardScaler()),
             ("classifier", ResampledClassifier(
-                estimator=CatBoostClassifier(verbose=(verbose > 2)),
-                resampler=SimpleSMOTE(random_state=42),
+                estimator=CatBoostClassifier(
+                    verbose=(verbose > 2),
+                    allow_writing_files=False,
+                    random_seed=random_state,
+                ),
+                resampler=SimpleSMOTE(random_state=random_state),
             )),
         ]
     )
@@ -4185,6 +4216,7 @@ def explain_clusters(
     full_cluster_clf: Pipeline,
     samples: int = 10000,
     n_jobs: int = -1,
+    random_state: Optional[int] = 42,
 ):  # pragma: no cover
     """Compute SHAP feature importance for models mapping chunk_stats to cluster assignments.
 
@@ -4194,6 +4226,7 @@ def explain_clusters(
         full_cluster_clf (imblearn.pipeline.Pipeline): trained supervised model on the full dataset, mapping chunk stats to cluster assignments.
         samples (int): number of samples to draw from the original chunk_stats dataset.
         n_jobs (int): number of parallel jobs to run. If -1 (default), all CPUs are used.
+        random_state (int, optional): random seed used for k-means background selection, subsampling, and SHAP sampling. Defaults to 42.
 
     Returns:
         shap_values (list): shap_values per cluster.
@@ -4213,15 +4246,25 @@ def explain_clusters(
     processed_stats = pd.DataFrame(X_scaled, columns=chunk_stats.columns)
 
     n_clusters = len(np.unique(hard_counts))
-    explainer = shap.KernelExplainer(
-        clfwrap.predict_proba,  # this expects scaled input
-        data=shap.kmeans(processed_stats, n_clusters),
-        normalize=False,
-    )
-    if samples is not None and samples < chunk_stats.shape[0]:
-        processed_stats = processed_stats.sample(samples)
-    shap_values = explainer.shap_values(
-        processed_stats, nsamples=samples, n_jobs=n_jobs
-    )
+    with deepof.utils._local_np_seed(random_state):
+        explainer = shap.KernelExplainer(
+            clfwrap.predict_proba,  # this expects scaled input
+            data=shap.kmeans(processed_stats, n_clusters),
+            normalize=False,
+        )
+        if samples is not None and samples < chunk_stats.shape[0]:
+            processed_stats = processed_stats.sample(samples, random_state=random_state)
+        nsamples = max(int(samples), 2 * processed_stats.shape[1] + 64) if samples is not None else "auto"
+        try:
+            shap_values = explainer.shap_values(
+                processed_stats, nsamples=nsamples, n_jobs=n_jobs
+            )
+        except ValueError:
+            shap_values = explainer.shap_values(
+                processed_stats,
+                nsamples=nsamples,
+                l1_reg=f"num_features({min(10, processed_stats.shape[1])})",
+                n_jobs=n_jobs,
+            )
 
     return shap_values, explainer, processed_stats

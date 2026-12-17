@@ -144,7 +144,7 @@ class SimpleSMOTE(BaseEstimator):
         return np.vstack(X_out), np.concatenate(y_out)
 
 
-class ResampledClassifier(BaseEstimator, ClassifierMixin):
+class ResampledClassifier(ClassifierMixin, BaseEstimator):
     """Wrap a classifier; resample (X, y) inside fit before training.
 
     Works inside sklearn.pipeline.Pipeline and with sklearn.model_selection tools.
@@ -171,17 +171,18 @@ class ResampledClassifier(BaseEstimator, ClassifierMixin):
     def __getattr__(self, name: str):
         """
         Delegate unknown attributes/methods to the fitted estimator.
-
-        This removes the need to re-define predict/predict_proba/decision_function/score
-        unless you want custom input validation.
         """
         if name.endswith("_"):
             raise AttributeError(name)
         check_is_fitted(self, "estimator_")
         return getattr(self.estimator_, name)
 
-    # Optional: keep predict with validation if you prefer strict checks.
     def predict(self, X):
         check_is_fitted(self, "estimator_")
         X = check_array(X, accept_sparse=False)
         return self.estimator_.predict(X)
+
+    def predict_proba(self, X):
+        check_is_fitted(self, "estimator_")
+        X = check_array(X, accept_sparse=False)
+        return self.estimator_.predict_proba(X)

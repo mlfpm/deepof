@@ -439,9 +439,11 @@ def resolve_model_configs(
             if teacher_cfg.include_edges_view is None:
                 teacher_cfg.include_edges_view = True
             if teacher_cfg.include_angles_view is None:
-                teacher_cfg.include_angles_view = bool(meta_info and meta_info.get("angle_columns"))
+                ang_cols = meta_info.get("angle_columns") if meta_info else None
+                teacher_cfg.include_angles_view = ang_cols is not None and len(ang_cols) > 0
             if teacher_cfg.include_kinematics_view is None:
-                teacher_cfg.include_kinematics_view = bool(meta_info and meta_info.get("kinematics_columns"))
+                kin_cols = meta_info.get("kinematics_columns") if meta_info else None
+                teacher_cfg.include_kinematics_view = kin_cols is not None and len(kin_cols) > 0
             if teacher_cfg.include_nodes_view is None:
                 teacher_cfg.include_nodes_view = not (
                     teacher_cfg.include_edges_view
@@ -1258,9 +1260,20 @@ def embedding_per_video(
                 )
                 n_channels = node_channels(processed_meta)
                 model_channels = getattr(model, "input_shape", (None,) * 3)[-1]
-                if model_channels is not None and model_channels != n_channels:
+                needs_mask = bool(
+                    getattr(model, "use_imputation_mask_input", True)
+                    or getattr(model, "zero_mask_imputed", False)
+                )
+                expected_channels = (
+                    3 if (model_channels is not None and model_channels >= 4 and not needs_mask) else model_channels
+                )
+                if (
+                    expected_channels is not None
+                    and n_channels != expected_channels
+                    and not (expected_channels == 3 and n_channels >= 4 and not needs_mask)
+                ):
                     raise ValueError(
-                        f"The model was trained on {model_channels} node features per body part, the data has {n_channels}: "
+                        f"The model expects {expected_channels} node features per body part, the data has {n_channels}: "
                         "use the to_preprocess of a get_graph_dataset call with the same include_imputation_mask setting as in "
                         "training."
                     )
@@ -1323,16 +1336,17 @@ def embedding_per_video(
                        else project_to_views(emb, projection, view_weights))
             if coordinates._very_large_project:
                 os.makedirs(os.path.join(model_tables, key), exist_ok=True)
+            animal_tag = f"_{animal}" if per_animal else ""
 
             if not contrastive:
                 sc_raw = torch.cat(sc_list, dim=0) if sc_list else None
                 sc = sc_raw.cpu().numpy()
                 # save paths for modified tables
-                table_path = os.path.join(model_tables, key, key + '_' + file_name + '_softc')
+                table_path = os.path.join(model_tables, key, f"{key}{animal_tag}_{file_name}_softc")
                 soft_counts[out_key] = deepof.utils.save_dt(sc,table_path,coordinates._very_large_project)
 
             # save paths for modified tables
-            table_path = os.path.join(model_tables, key, key + '_' + file_name + '_embed')
+            table_path = os.path.join(model_tables, key, f"{key}{animal_tag}_{file_name}_embed")
             embeddings[out_key] = deepof.utils.save_dt(emb,table_path,coordinates._very_large_project)
 
             #to not flood the output with loading bars

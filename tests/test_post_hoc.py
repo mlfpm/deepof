@@ -713,3 +713,60 @@ def test_consensus_partition_and_readout():
     # cluster_number_selection defaults to modularity and respects _view_space (center-only)
     df = deepof.post_hoc.cluster_number_selection(emb_by_animal["B"], k_range=[2, 3, 4], n_micro=12, n_repeats=2)
     assert df.attrs["method"] == "modularity"
+
+
+def test_post_hoc_determinism():
+    """PCA aggregation, chunk sampling, cluster detector training, and SHAP explanations are reproducible."""
+    prun = create_project(
+        "test_multi_topview",
+        animal_ids=ANIMAL_IDS["test_multi_topview"],
+        exp_conditions=TEST_CONDITIONS,
+        frame_rate=25,
+    )
+    keys = list(prun._tables.keys())
+    embeddings = random_embeddings(keys, 95, 6)
+    soft_counts = random_soft_counts(keys, 95, 4)
+
+    toc_1 = deepof.post_hoc.get_time_on_cluster(soft_counts, reduce_dim=True)
+    toc_2 = deepof.post_hoc.get_time_on_cluster(soft_counts, reduce_dim=True)
+    pd.testing.assert_frame_equal(toc_1, toc_2)
+
+    agg_1 = deepof.post_hoc.get_aggregated_embedding(embeddings, reduce_dim=True, agg="mean")
+    agg_2 = deepof.post_hoc.get_aggregated_embedding(embeddings, reduce_dim=True, agg="mean")
+    pd.testing.assert_frame_equal(agg_1, agg_2)
+
+    np.random.seed(11)
+    cs_1, hc_1, bi_1 = deepof.post_hoc.annotate_time_chunks(
+        prun, soft_counts=soft_counts, animal_id="B", window_size=6, samples=20, aggregate="mean"
+    )
+    np.random.seed(777)
+    cs_2, hc_2, bi_2 = deepof.post_hoc.annotate_time_chunks(
+        prun, soft_counts=soft_counts, animal_id="B", window_size=6, samples=20, aggregate="mean"
+    )
+    pd.testing.assert_frame_equal(cs_1, cs_2)
+    pd.testing.assert_series_equal(hc_1, hc_2)
+    assert [np.array_equal(a, b) for a, b in zip(bi_1, bi_2)] == [True] * len(bi_1)
+
+    # Tiny deterministic classification + SHAP run preserving global RNG
+    rng = np.random.default_rng(0)
+    n_samples = 24
+    X = pd.DataFrame(rng.normal(size=(n_samples, 3)), columns=["f0", "f1", "f2"])
+    y = pd.Series(np.tile([0, 1], n_samples // 2))
+    bin_info = {"v0": np.arange(12), "v1": np.arange(12)}
+
+    np.random.seed(321)
+    expected_next = np.random.random()
+
+    np.random.seed(321)
+    clf1, perf1, _ = deepof.post_hoc.train_supervised_cluster_detectors(X, y, bin_info, n_folds=2, verbose=0)
+    shap1, _, data1 = deepof.post_hoc.explain_clusters(X, y, clf1, samples=10, n_jobs=1)
+    assert np.random.random() == expected_next
+
+    np.random.seed(999)
+    clf2, perf2, _ = deepof.post_hoc.train_supervised_cluster_detectors(X, y, bin_info, n_folds=2, verbose=0)
+    shap2, _, data2 = deepof.post_hoc.explain_clusters(X, y, clf2, samples=10, n_jobs=1)
+
+    np.testing.assert_allclose(clf1.predict_proba(X.values), clf2.predict_proba(X.values))
+    np.testing.assert_allclose(perf1["test_roc_auc_ovo_weighted"], perf2["test_roc_auc_ovo_weighted"])
+    pd.testing.assert_frame_equal(data1, data2)
+    np.testing.assert_allclose(np.asarray(shap1), np.asarray(shap2))

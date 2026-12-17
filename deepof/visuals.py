@@ -1335,28 +1335,28 @@ def plot_enrichment(
 
     else:
         # Plot a barchart grouped per experimental conditions
-        np.random.seed(42) #to ensure the outlier points are always jittered the same (relevant for automatic testing)
-        sns.barplot(
-            data=enrichment,
-            x="cluster",
-            y="time on cluster",
-            order=bar_order,
-            hue="exp condition",
-            hue_order=all_exp_conditions,
-            ax=ax,
-        )
-        sns.stripplot(
-            data=enrichment,
-            x="cluster",
-            y="time on cluster",
-            order=bar_order,
-            hue="exp condition",
-            hue_order=all_exp_conditions,
-            color="black",
-            ax=ax,
-            dodge=True,
-        )
-        np.random.seed(None)
+        with deepof.utils._local_np_seed(42):
+            # Ensure outlier points are always jittered reproducibly without resetting global RNG
+            sns.barplot(
+                data=enrichment,
+                x="cluster",
+                y="time on cluster",
+                order=bar_order,
+                hue="exp condition",
+                hue_order=all_exp_conditions,
+                ax=ax,
+            )
+            sns.stripplot(
+                data=enrichment,
+                x="cluster",
+                y="time on cluster",
+                order=bar_order,
+                hue="exp condition",
+                hue_order=all_exp_conditions,
+                color="black",
+                ax=ax,
+                dodge=True,
+            )
 
         ax.set_ylabel(y_axis_label)
     if not polar_depiction:
@@ -1773,7 +1773,7 @@ def plot_transitions(
                 G = nx.DiGraph(grouped_transitions)
             weights = [G[u][v]["weight"] * 10 for u, v in G.edges()]
 
-            pos = nx.spring_layout(G, scale=1, center=None, dim=2)
+            pos = nx.spring_layout(G, scale=1, center=None, dim=2, seed=0)
 
             nx.draw(
                 G,
@@ -1825,7 +1825,10 @@ def plot_transitions(
                 **kwargs,
             )
             ax.set_title(exp_condition)
+            ticks = np.arange(len(reordered_columns)) + 0.5
+            ax.set_xticks(ticks)
             ax.set_xticklabels(reordered_columns, rotation=90)
+            ax.set_yticks(ticks)
             ax.set_yticklabels(reordered_columns, rotation=0)
 
     if ax is None:
@@ -2225,7 +2228,10 @@ def plot_associations(
         ax.set_title(condition_values[0]+ " - "+ condition_values[1])
     else:
         ax.set_title("all")
+    ticks = np.arange(len(included_behaviors)) + 0.5
+    ax.set_xticks(ticks)
     ax.set_xticklabels(included_behaviors, rotation=90)
+    ax.set_yticks(ticks)
     ax.set_yticklabels(included_behaviors, rotation=0)
 
 
@@ -2365,22 +2371,21 @@ def plot_stationary_entropy(
         by=ungrouped_entropy_scores.columns[2], inplace=True
     )
     # Draw violin/strip plots with full-video entropy
-    np.random.seed(42)
-    sns.violinplot(
-        data=ungrouped_entropy_scores,
-        y="exp condition",
-        x="entropy",
-        ax=ax,
-        linewidth=2,
-    )
-    sns.stripplot(
-        data=ungrouped_entropy_scores,
-        y="exp condition",
-        x="entropy",
-        ax=ax,
-        color="black",
-    )
-    np.random.seed(None)
+    with deepof.utils._local_np_seed(42):
+        sns.violinplot(
+            data=ungrouped_entropy_scores,
+            y="exp condition",
+            x="entropy",
+            ax=ax,
+            linewidth=2,
+        )
+        sns.stripplot(
+            data=ungrouped_entropy_scores,
+            y="exp condition",
+            x="entropy",
+            ax=ax,
+            color="black",
+        )
     plt.ylabel("experimental condition")
 
     if add_stats and len(set(exp_conditions.values())) < 2:
@@ -2495,30 +2500,29 @@ def plot_normative_log_likelihood(
             "themselves, and a barplot depicting the normative likelihood per condition. Instead of"
             "a single ax, pass a list with two."
         )
-    np.random.seed(42)
-    sns.boxplot(
-        data=embedding_dataset.sort_values(
-            "experimental condition",
-            key=lambda x: x == normative_model,
-            ascending=False,
-        ),
-        x="experimental condition",
-        y="norm_scores",
-        ax=ax2,
-    )
-    sns.stripplot(
-        data=embedding_dataset.sort_values(
-            "experimental condition",
-            key=lambda x: x == normative_model,
-            ascending=False,
-        ),
-        x="experimental condition",
-        y="norm_scores",
-        dodge=True,
-        color="black",
-        ax=ax2,
-    )
-    np.random.seed(None)
+    with deepof.utils._local_np_seed(42):
+        sns.boxplot(
+            data=embedding_dataset.sort_values(
+                "experimental condition",
+                key=lambda x: x == normative_model,
+                ascending=False,
+            ),
+            x="experimental condition",
+            y="norm_scores",
+            ax=ax2,
+        )
+        sns.stripplot(
+            data=embedding_dataset.sort_values(
+                "experimental condition",
+                key=lambda x: x == normative_model,
+                ascending=False,
+            ),
+            x="experimental condition",
+            y="norm_scores",
+            dodge=True,
+            color="black",
+            ax=ax2,
+        )
 
     ax2.set_xlabel("")
     ax2.set_ylabel("centered normative log likelihood")
@@ -2762,8 +2766,7 @@ def plot_embeddings(
                 valid_samples[key]=bin_info[key]["time"]
             current_emb=current_emb[valid_samples[key]]
 
-            np.random.seed(seed=umap_random_state)
-            sample_ids = np.random.choice(
+            sample_ids = np.random.default_rng(umap_random_state).choice(
                 range(current_emb.shape[0]), samples, replace=False,
             )
             samples_dict[key] = sample_ids
@@ -3750,6 +3753,22 @@ def animate_skeleton(
     plt.tight_layout()
 
     # ----------------------------------------------------------------------
+    # Ensure matplotlib can locate ffmpeg (fall back to bundled imageio-ffmpeg)
+    # ----------------------------------------------------------------------
+    import shutil
+    ffmpeg_path = plt.rcParams.get("animation.ffmpeg_path", "ffmpeg")
+    if not os.path.isabs(ffmpeg_path):
+        found = shutil.which(ffmpeg_path)
+        if found:
+            plt.rcParams["animation.ffmpeg_path"] = os.path.abspath(found)
+        else:
+            try:
+                import imageio_ffmpeg
+                plt.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:
+                pass
+
+    # ----------------------------------------------------------------------
     # Optional saving
     # ----------------------------------------------------------------------
     if save is not None:
@@ -3876,12 +3895,11 @@ def plot_cluster_detection_performance(
         xticklabels = [str(column) for column in dataset.columns]
 
         # both throw iteritems deprecation warning
-        np.random.seed(42)
-        sns.barplot(
-            data=dataset, ci=95, color=sns.color_palette("Blues").as_hex()[-3], ax=ax
-        )
-        sns.stripplot(data=dataset, color="black", ax=ax)
-        np.random.seed(None)
+        with deepof.utils._local_np_seed(42):
+            sns.barplot(
+                data=dataset, ci=95, color=sns.color_palette("Blues").as_hex()[-3], ax=ax
+            )
+            sns.stripplot(data=dataset, color="black", ax=ax)
 
         ax.axhline(1 / n_clusters, linestyle="--", color="black")
         ax.set_ylim(0, 1)
@@ -3929,6 +3947,7 @@ def plot_shap_swarm_per_cluster(
     max_display: int = 10,
     save: str = False,
     show: bool = True,
+    random_state: Optional[int] = 42,
 ):
     """Plot a swarm plot of the SHAP values for a given cluster.
 
@@ -3940,6 +3959,7 @@ def plot_shap_swarm_per_cluster(
         max_display (int): maximum number of features to display.
         save (str): if provided, saves the figure to the specified file.
         show (bool): if True, shows the figure.
+        random_state (int, optional): random seed used for SHAP swarm jitter. Defaults to 42.
 
     """
     shap_vals = copy.deepcopy(shap_values)
@@ -3947,13 +3967,14 @@ def plot_shap_swarm_per_cluster(
     if cluster != "all":
         shap_vals = shap_vals[cluster]
 
-    shap.summary_plot(
-        shap_vals,
-        data_to_explain,
-        max_display=max_display,
-        show=False,
-        feature_names=data_to_explain.columns,
-    )
+    with deepof.utils._local_np_seed(random_state):
+        shap.summary_plot(
+            shap_vals,
+            data_to_explain,
+            max_display=max_display,
+            show=False,
+            feature_names=data_to_explain.columns,
+        )
 
     if save:
         plt.savefig(

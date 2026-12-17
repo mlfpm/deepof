@@ -2980,7 +2980,7 @@ class Coordinates:
             speed_ / acc_ / wave<f>hz_ median and second, and (<a>_<b>_kinematics, dist_rate_<part a>-<part b> /
             dist_acc_<part a>-<part b>) ("kinematics" without animal ids).
         """
-        coords = self.get_coords(center="arena", return_path=return_path)
+        coords = self.get_coords(center="arena", file_name="kinematics_coords", return_path=return_path)
         animal_ids = [a for a in self._animal_ids if a] if self._animal_ids and self._animal_ids[0] else [""]
         bands = [f for f in deepof.utils.KINEMATICS_WAVELET_HZ if f >= 0.45 * self._frame_rate]
         if bands:
@@ -3442,7 +3442,7 @@ class Coordinates:
             include_kinematics (bool): If True, the third array additionally contains unscaled kinematics from get_kinematics (targets for the regression teacher). Not available with precomputed_tab_dict. None (default): True when preprocess=True and precomputed_tab_dict is None.
             align_per_window (bool): Only with body parts as center and align, and coord_standardize="groupwise" or None. If True, every window is aligned on its centre frame (window_size // 2) so movement and turning within the window stay in the coordinates while arena position/heading are removed. None (default): True whenever its preconditions are satisfied.
             frame_mask (dict): {video: boolean array over all frames of its table}. Only the frames that are True enter the statistics of the scaling (body length per video, global scalers) and the kinematics (the other frames are interpolated there, see get_kinematics); all frames are scaled and windowed. None (default): all frames.
-            per_animal (bool): Only for projects with several animals (ignored otherwise). If True, every animal gets its own focal windows under "<video>::<animal>" with one shared scaler. None (default): True whenever several animals are present, animal_id is None, preprocess=True, center != 'arena', not return_as_paths, and (not social_context or align).
+            per_animal (bool): Only for projects with several animals (ignored otherwise). If True, every animal gets its own focal windows under "<video>::<animal>" with one shared scaler. None (default): True whenever several animals are present, animal_id is None, preprocess=True, center != 'arena', and (not social_context or align).
             social_context (bool): Only with per_animal. If True (default), windows of an animal additionally contain proximity-faded features of each partner as trailing social nodes (only supported by the contrastive model).
             social_range (float): Distance in body lengths at which the social context has faded to 1 / e. Defaults to 0.75.
             social_absent_partner (str): Social context in frames in which a partner is absent (no tracked body part): "zero" (zeros, no invented partner) or "interpolate" (linear interpolation over the absence, the behaviour up to 0.9.0). None (default): taken from pretrained_scaler ("interpolate" for pre-0.9.1 scalers), "zero" for new data.
@@ -3502,22 +3502,20 @@ class Coordinates:
                 and animal_id is None
                 and preprocess
                 and center != "arena"
-                and not return_as_paths
                 and (not social_context or align)
             )
         if (per_animal and several_animals) or _focal:
-            if ((animal_id is not None and not _focal) or not preprocess or center == "arena" or return_as_paths
+            if ((animal_id is not None and not _focal) or not preprocess or center == "arena"
                     or (social_context and not align)):
-                raise ValueError("per_animal=True needs animal_id=None, preprocess=True, a body part as center (e.g. "
-                                 "center='Center'; with social_context also align, e.g. 'Spine_1') and is not "
-                                 "available for very large projects (return_as_paths).")
+                raise ValueError("per_animal=True needs animal_id=None, preprocess=True, and a body part as center "
+                                 "(e.g. center='Center'; with social_context also align, e.g. 'Spine_1').")
         if per_animal and several_animals and not _focal:
             return self._get_graph_dataset_per_animal(
                 dict(window_size=window_size, bin_size=bin_size, bin_index=bin_index, precomputed_bins=precomputed_bins,
                      samples_max=samples_max, align_video_lengths=align_video_lengths, center=center, polar=polar,
                      align=align, scale=scale, dist_standardize=dist_standardize, speed_standardize=speed_standardize,
-                     coord_standardize=coord_standardize, include_angles=include_angles,
-                     mouse_size_normalization=mouse_size_normalization,
+                     coord_standardize=coord_standardize, return_as_paths=return_as_paths,
+                     include_angles=include_angles, mouse_size_normalization=mouse_size_normalization,
                      include_imputation_mask=include_imputation_mask, include_kinematics=include_kinematics,
                      align_per_window=align_per_window, frame_mask=frame_mask, social_context=social_context,
                      social_range=social_range, **choices),
@@ -3537,10 +3535,12 @@ class Coordinates:
                 stored_win += 1
             window_size = stored_win
         
+        animal_tag = f" ({animal_id})" if (_focal and animal_id) else ""
+        load_desc = f"{'Preparing graph' if (_focal and precomputed_tab_dict is not None) else 'Loading tables'}{animal_tag}"
         N_steps=5
         if precomputed_tab_dict is not None:           
             N_steps=2
-        with tqdm(total=N_steps, desc=f"{'Loading tables':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="step") as pbar:
+        with tqdm(total=N_steps, desc=f"{load_desc:<{PROGRESS_BAR_FIXED_WIDTH}}", unit="step") as pbar:
                             
             if precomputed_tab_dict is not None:  # pragma: no cover
                 pbar.set_postfix(step="Loading data")
@@ -3611,26 +3611,50 @@ class Coordinates:
                     *([angles] if include_angles else []),
                     *([kinematics] if kinematics is not None else []),
                     dists,
+                    file_name=f"merged_{animal_id}" if _focal else "merged",
                     save_as_paths=return_as_paths
                     )
                 if _focal:
                     # Body part names without the id prefix (the same columns for every animal); the kinematics of the
                     # other animals and of the pairs are dropped
                     own = f"{animal_id}_kinematics"
-                    arena_coords = self.get_coords(center="arena") if social_context else None
-                    for key in tab_dict.keys():
-                        tab = tab_dict[key]
+                    arena_coords = self.get_coords(
+                        center="arena", file_name="arena_coords", return_path=return_as_paths
+                    ) if social_context else None
+                    def _finalize_focal_key(key_in, tab_in, table_path_in, length_in):
                         if social_context:  # appended after the distances (the column order above is kept)
-                            rows = None if frame_mask is None else frame_mask[key]
-                            length = deepof.utils.table_body_lengths(tab, [animal_id], rows=rows)[animal_id]
-                            tab = pd.concat([tab, self._social_context_table(
-                                get_dt(arena_coords, key), animal_id, center, align, length, social_range,
+                            tab_in = pd.concat([tab_in, self._social_context_table(
+                                get_dt(arena_coords, key_in), animal_id, center, align, length_in, social_range,
                                 absent_partner=social_absent_partner)], axis=1)
-                        tab = tab.loc[:, [not (isinstance(c, tuple) and str(c[0]).endswith("kinematics") and c[0] != own)
-                                          for c in tab.columns]]
-                        tab.columns = pd.Index([_strip_animal_prefix(c, animal_id) for c in tab.columns],
-                                               tupleize_cols=False)
-                        tab_dict[key] = tab
+                        tab_in = tab_in.loc[:, [not (isinstance(c, tuple) and str(c[0]).endswith("kinematics") and c[0] != own)
+                                                for c in tab_in.columns]]
+                        tab_in.columns = pd.Index([_strip_animal_prefix(c, animal_id) for c in tab_in.columns],
+                                                  tupleize_cols=False)
+                        tab_dict[key_in] = _save_replacing_table(tab_in, table_path_in, return_as_paths)
+
+                    reliable_lengths, deferred_focal = [], []
+                    for key in tab_dict.keys():
+                        tab, table_path = get_dt(tab_dict, key, return_path=True)
+                        if social_context:
+                            rows = None if frame_mask is None else frame_mask[key]
+                            bl_map, rel_map = deepof.utils.table_body_lengths(
+                                tab, [animal_id], rows=rows, return_reliable=True
+                            )
+                            length = bl_map[animal_id]
+                            if rel_map[animal_id]:
+                                reliable_lengths.append(length)
+                                _finalize_focal_key(key, tab, table_path, length)
+                            else:
+                                deferred_focal.append((key, length))
+                        else:
+                            _finalize_focal_key(key, tab, table_path, np.nan)
+                    if deferred_focal:
+                        cohort_med = float(np.median(reliable_lengths)) if reliable_lengths else None
+                        for key, fallback_len in deferred_focal:
+                            tab, table_path = get_dt(tab_dict, key, return_path=True)
+                            _finalize_focal_key(
+                                key, tab, table_path, cohort_med if cohort_med is not None else fallback_len
+                            )
                     edge_feature_names = [_strip_animal_prefix(c, animal_id) for c in edge_feature_names]
                     angle_feature_names = [_strip_animal_prefix(c, animal_id) for c in angle_feature_names]
 
@@ -3763,6 +3787,7 @@ class Coordinates:
                 coord_reference=reference,
                 animal_ids=[""] if _focal else None,
                 fit_only=_fit_only,
+                desc_suffix=animal_tag,
                 **kwargs,
                 )
             if _fit_only:  # (tables without id prefix, (valid keys, scaler samples, body lengths))
@@ -3792,7 +3817,7 @@ class Coordinates:
                 metainfo['social_partners'] = len({name.split("_", 1)[0] for name in social_names})
                 metainfo['social_columns'] = social_names
 
-            with tqdm(total=len(to_preprocess),desc=f"{'Reshaping':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="table") as pbar:
+            with tqdm(total=len(to_preprocess), desc=f"{f'Reshaping{animal_tag}':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="table") as pbar:
                 for k in range(0,len(to_preprocess)):
                 
                     num_rows=0
@@ -3844,7 +3869,7 @@ class Coordinates:
 
             shapes=[]
             num_rows=0
-            with tqdm(total=len(to_preprocess), desc=f"{'Reshaping':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="array") as pbar:
+            with tqdm(total=len(to_preprocess), desc=f"{f'Reshaping{animal_tag}':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="array") as pbar:
                 for key in to_preprocess.keys():
 
                     tab, table_path = get_dt(to_preprocess, key, return_path=True) 
@@ -3922,7 +3947,7 @@ class Coordinates:
         if scaler is None or not tabs:
             for a in ids:  # tables of every animal and the samples for the shared scaler
                 tab_dict, (_, s, lengths[a]) = self.get_graph_dataset(
-                    animal_id=a, _focal=True, _fit_only=True, precomputed_tab_dict=tabs.get(a), return_as_paths=False,
+                    animal_id=a, _focal=True, _fit_only=True, precomputed_tab_dict=tabs.get(a),
                     pretrained_scaler=animal_scaler(scaler, a),
                     **dict(args, include_kinematics=args["include_kinematics"] and a not in tabs), **kwargs)
                 tabs[a] = tab_dict
@@ -3941,11 +3966,12 @@ class Coordinates:
             scaler = dict(scaler, **{name: args[name] for name in PREPROCESSING_CHOICES})
 
         train, test, meta_info, adjacency = {}, {}, None, None
+        base_file_name = kwargs.get("file_name", "preprocessed")
         for a in ids:
+            per_animal_kwargs = dict(kwargs, file_name=f"{base_file_name}_{a}")
             (tr, te), meta, adjacency, _, _ = self.get_graph_dataset(
                 animal_id=a, _focal=True, precomputed_tab_dict=tabs[a], pretrained_scaler=animal_scaler(scaler, a),
-                return_as_paths=False,
-                **dict(args, include_kinematics=False), **kwargs)
+                **dict(args, include_kinematics=False), **per_animal_kwargs)
             train.update({f"{key}{PER_ANIMAL_SEP}{a}": value for key, value in tr.items()})
             test.update({f"{key}{PER_ANIMAL_SEP}{a}": value for key, value in te.items()})
             if meta_info is None:
@@ -4344,19 +4370,6 @@ class Coordinates:
             Tuple: Tuple containing all trained models. See specific model documentation under deepof.clustering.training for details.
         """
         
-        ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ###
-        # not needed anymore after refactor
-        # extract from Tuple
-        preprocessed_train, _= preprocessed_object
-        pt_shape=get_dt(preprocessed_train,list(preprocessed_train.keys())[0], only_metainfo=True)['shape']
-
-        bin_info=_preprocess_time_bins(coordinates=self, bin_size=bin_size,bin_index=bin_index,precomputed_bins=precomputed_bins, tab_dict_for_binning=preprocessed_object[0], samples_max=samples_max)
-        bin_info_test=_preprocess_time_bins(coordinates=self, bin_size=bin_size,bin_index=bin_index,precomputed_bins=precomputed_bins, tab_dict_for_binning=preprocessed_object[1], samples_max=samples_max)
-        bin_info.update(bin_info_test)
-
-        ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ###
-
-        ###
         # get full pretrained model path
         if pretrained:
             pretrained = os.path.join(self._project_path, self._project_name, "Trained_models","models",pretrained)  
@@ -4804,6 +4817,7 @@ class TableDict(dict):
         coord_reference: Optional[str] = None,
         animal_ids: Optional[list] = None,
         fit_only: bool = False,
+        desc_suffix: str = "",
     ) -> tuple:
         """
         Preprocess pose tables for model training (refactor of preprocess).
@@ -4887,6 +4901,11 @@ class TableDict(dict):
 
         # ========== Step 1: Collect samples for global scaler fitting ==========
 
+        pass1_desc = (
+            f"Fitting scaler{desc_suffix}"
+            if fit_only
+            else (f"Validating tables{desc_suffix}" if (pretrained_scaler is not None and desc_suffix) else f"Sampling{desc_suffix}")
+        )
         valid_keys, samples, _refs, body_lengths = deepof.utils._pp_pass1_collect_samples(
             self,
             keys_list=keys_list,
@@ -4903,6 +4922,7 @@ class TableDict(dict):
             mouse_size_normalization=mouse_size_normalization,
             frame_mask=frame_mask,
             coord_reference=coord_reference,
+            desc=pass1_desc,
         )
 
         if not valid_keys:
@@ -4951,6 +4971,7 @@ class TableDict(dict):
             save_as_paths=save_as_paths,
             frame_mask=frame_mask,
             coord_reference=coord_reference,
+            desc=f"Scaling{desc_suffix}",
         )
 
         # ========== Step 4: Extract windows ==========
@@ -4963,7 +4984,7 @@ class TableDict(dict):
             window_step=window_step,
             save_as_paths=save_as_paths,
             shuffle=shuffle,
-            windows_desc="Get training windows",
+            windows_desc=f"Get training windows{desc_suffix}",
         )
 
         if test_videos and len(test_index) > 0:
@@ -4973,7 +4994,7 @@ class TableDict(dict):
                 window_step=window_step,
                 save_as_paths=save_as_paths,
                 shuffle=shuffle,
-                windows_desc="Get testing windows",
+                windows_desc=f"Get testing windows{desc_suffix}",
             )
         else:
             test_shape = (0,)
