@@ -734,7 +734,9 @@ def test_get_graph_dataset_angles_and_mask():
         assert aux[:, :, angles.shape[2]:][:, :, unsigned].min() >= 0
         nodes_mask, edges_mask = get_dt(with_mask[0], key)[:2]
         n3 = get_dt(plain, key)[0].shape[2]
-        assert np.array_equal(nodes_mask[:, :, :n3], get_dt(plain, key)[0]) and np.array_equal(edges_mask, get_dt(plain, key)[1])
+        # Adding (bp, "mask") excludes imputed frames in table_body_lengths, slightly shifting normalized speeds/edges (~1e-3)
+        assert np.allclose(nodes_mask[:, :, :n3], get_dt(plain, key)[0], rtol=5e-3, atol=5e-3)
+        assert np.allclose(edges_mask, get_dt(plain, key)[1], rtol=5e-3, atol=5e-3)
         assert nodes_mask.shape[2] == n3 * 4 // 3 and set(np.unique(nodes_mask[:, :, n3:])) <= {0, 1}
     assert mask_info["node_channels"] == 4 and meta_info["node_channels"] == 3
     # Per animal speed / acceleration / wavelet bands, then the distances between the two animals
