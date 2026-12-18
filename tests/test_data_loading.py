@@ -205,3 +205,25 @@ def test_data_manager_round_trips(tmp_path):
         manager.conn.execute('CREATE TABLE "broken" (data BLOB, metadata TEXT)')
         manager.conn.execute('INSERT INTO "broken" VALUES (NULL, \'not json\')')
         assert "error" in manager.load("broken", only_metainfo=True)
+
+
+def test_data_manager_save_without_time_meta_primary_key(tmp_path):
+    """Saving a table whose _dm_time_meta lacks a PRIMARY KEY replaces its row cleanly without ON CONFLICT errors."""
+    import duckdb
+    from deepof.data_manager import DataManager
+
+    db_path = os.path.join(tmp_path, "legacy_meta.duckdb")
+    con = duckdb.connect(db_path)
+    con.execute('CREATE TABLE "_dm_time_meta" (table_name VARCHAR, n_rows BIGINT, end_ns BIGINT)')
+    con.execute('INSERT INTO "_dm_time_meta" VALUES (\'tbl\', 1, 999)')
+    con.close()
+
+    df = pd.DataFrame({"a": [1.0, 2.0, 3.0]}, index=pd.timedelta_range("00:00:00", periods=3, freq="40ms"))
+    with DataManager(db_path) as manager:
+        manager.save("tbl", df)
+        rows = manager.conn.execute('SELECT n_rows, end_ns FROM "_dm_time_meta" WHERE table_name = ?', ["tbl"]).fetchall()
+        assert len(rows) == 1
+        assert rows[0][0] == 3
+        loaded = manager.load("tbl", load_index=True)
+        assert list(loaded.index) == ["00:00:00", "00:00:00.040000", "00:00:00.080000"]
+

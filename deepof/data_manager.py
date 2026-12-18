@@ -118,8 +118,12 @@ class DataManager:
                 n_rows, end_ns = time_meta
                 self._ensure_time_meta_table()
                 self.conn.execute(
-                    'INSERT OR REPLACE INTO "_dm_time_meta" (table_name, n_rows, end_ns) VALUES (?, ?, ?)',
-                    [table_name, int(n_rows), int(end_ns)]
+                    'DELETE FROM "_dm_time_meta" WHERE table_name = ?',
+                    [table_name],
+                )
+                self.conn.execute(
+                    'INSERT INTO "_dm_time_meta" (table_name, n_rows, end_ns) VALUES (?, ?, ?)',
+                    [table_name, int(n_rows), int(end_ns)],
                 )
         else:
             raise TypeError("Unsupported data type")
