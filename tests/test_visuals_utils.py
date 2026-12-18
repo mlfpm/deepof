@@ -1286,3 +1286,40 @@ def test_compute_umap_strided_determinism():
     z2 = deepof.post_hoc.compute_UMAP(emb, labels, random_state=0, fit_stride=5, min_dist=0.5)
     assert z1.shape == (n_frames, 2)
     np.testing.assert_allclose(z1, z2)
+
+
+def test_plot_heatmaps_multi_roi():
+    """plot_heatmaps supports a list of ROI numbers, filtering frames and drawing each ROI outline."""
+    coords = create_project(
+        "test_multi_topview",
+        animal_ids=["B", "W"],
+        exp_conditions={"test": pd.DataFrame({"CSDS": ["a"]}), "test2": pd.DataFrame({"CSDS": ["a"]})},
+    )
+    coords._arena_params = {
+        k: (np.array([250.0, 250.0]), np.array([200.0, 200.0]), 0.0) for k in coords._tables
+    }
+    roi1 = np.array([[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]])
+    roi2 = np.array([[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]])
+    coords._roi_dicts = {key: {1: roi1.copy(), 2: roi2.copy()} for key in coords._tables}
+
+    fig, ax = plt.subplots()
+    deepof.visuals.plot_heatmaps(
+        coords,
+        ["B_Center"],
+        center="arena",
+        exp_condition="CSDS",
+        condition_value="a",
+        experiment_id="average",
+        roi_number=[1, 2],
+        animals_in_roi="B",
+        in_roi_criterion="Center",
+        display_arena=True,
+        display_rois=True,
+        ax=ax,
+        show=False,
+    )
+    # Two dashed ROI polygon lines added plus circular arena Ellipse patch
+    assert len(ax.lines) == 2
+    assert len(ax.patches) >= 1
+    plt.close(fig)
+

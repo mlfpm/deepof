@@ -95,7 +95,7 @@ def plot_heatmaps(
     start_marker: str = None,
     samples_max: int = 20000,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     display_rois: bool = True,
     in_roi_criterion: str = "Center",
@@ -126,7 +126,7 @@ def plot_heatmaps(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored. Note: providing precomputed bins with gaps will result in an incorrect time vector depiction.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse                  
         invert_roi (bool): If True, the ROI selection is inverted: only frames in which the selected animals are outside of the ROI are kept. Defaults to False.
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded 
@@ -249,9 +249,11 @@ def plot_heatmaps(
             plot_arena(coordinates, center, "#ec5628", hmap, experiment_id)
 
     if coordinates._roi_dicts is not None and roi_number is not None and display_rois:
+        roi_numbers = roi_number if isinstance(roi_number, (list, tuple)) else [roi_number]
         for hmap in heatmaps.ravel():
-            color = BGR_to_hex(ROI_COLORS[roi_number-1])
-            plot_arena(coordinates, center, color, hmap, experiment_id, roi_number)
+            for r in roi_numbers:
+                color = BGR_to_hex(ROI_COLORS[(r - 1) % len(ROI_COLORS)])
+                plot_arena(coordinates, center, color, hmap, experiment_id, r)
 
     if not ax:
         plt.gca().invert_yaxis()
@@ -276,7 +278,7 @@ def plot_gantt(
     start_marker: str = None,
     samples_max=20000,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     roi_mode: str = "mousewise",
     in_roi_criterion: str = "Center",
@@ -299,7 +301,7 @@ def plot_gantt(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored. Note: providing precomputed bins with gaps will result in an incorrect time vector depiction.
         start_marker (str): name of start marker to be used for binning. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse                  
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded 
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI)
@@ -396,7 +398,7 @@ def _plot_experiment_gantt(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored. Note: providing precomputed bins with gaps will result in an incorrect time vector depiction.
         start_marker (str): name of start marker to be used for binning. Defaults to None, which leads to all signals starting at the actual 0.       
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded 
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI)
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse           
@@ -613,7 +615,7 @@ def _plot_behavior_gantt(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored. Note: providing precomputed bins with gaps will result in an incorrect time vector depiction.
         start_marker (str): name of start marker to be used for binning. Defaults to None, which leads to all signals starting at the actual 0.       
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded 
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI, only for supervised behaviors)        
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse          
@@ -1041,7 +1043,7 @@ def plot_enrichment(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.     
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded        
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI, only for supervised behaviors)                
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse          
@@ -1580,7 +1582,7 @@ def return_transitions(
     start_marker: str = None,
     samples_max: int=20000,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     in_roi_criterion: str = "Center", 
     invert_roi: bool = False,
@@ -1606,7 +1608,7 @@ def return_transitions(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded)
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded)
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse.
         invert_roi (bool): If True, the ROI selection is inverted: only frames in which the selected animals are outside of the ROI are kept. Defaults to False.
@@ -1669,7 +1671,7 @@ def plot_transitions(
     start_marker: str = None,
     samples_max: int=20000,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     in_roi_criterion: str = "Center", 
     invert_roi: bool = False,
@@ -1697,7 +1699,7 @@ def plot_transitions(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                      
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse.
         invert_roi (bool): If True, the ROI selection is inverted: only frames in which the selected animals are outside of the ROI are kept. Defaults to False.
@@ -1883,7 +1885,7 @@ def count_all_events(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                      
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse         
         invert_roi (bool): If True, the ROI selection is inverted: only frames in which the selected animals are outside of the ROI are kept. Defaults to False.
@@ -1973,7 +1975,7 @@ def plot_associations(
     precomputed_bins: np.ndarray = None,
     samples_max: int=20000,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     # Visualization parameters
     exp_condition: str = None,
@@ -1998,7 +2000,7 @@ def plot_associations(
         bin_index (Union[int,str]): index of the bin of size bin_size to select along the time dimension. Denotes exact start position in the time domain if given as string.
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                      
         exp_condition (str): Name of the experimental condition to use when plotting. If None (default) the first one available is used.        
         condition_values (list): Experimental condition values to plot. If available, it filters the experiments to keep only those whose condition value matches the given string in the provided exp_condition. If two condition values are given as a list, the difference between both sets of corresponding experiments is plotted
@@ -2297,7 +2299,7 @@ def plot_stationary_entropy(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                           
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse          
         invert_roi (bool): If True, the ROI selection is inverted: only frames in which the selected animals are outside of the ROI are kept. Defaults to False.
@@ -2614,7 +2616,7 @@ def plot_embeddings(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         samples_max (int): Maximum number of samples taken for plotting to avoid excessive computation times. If the number of rows in a data set exceeds this number the data is downsampled accordingly.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded) 
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded) 
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                                          
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI, only for supervised behaviors)                
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse          
@@ -4080,7 +4082,7 @@ def export_annotated_video(
         precomputed_bins (np.ndarray): precomputed time bins. If provided, bin_size and bin_index are ignored.
         start_marker (str): Name of a start marker (see load_start_markers) used as the time origin for binning, i.e. time bins are counted from each experiment's start marker. Defaults to None, which leads to all signals starting at the actual 0.
         frame_limit_per_video (int): number of frames to render per video. If None, all frames are included for all videos.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded)       
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded)       
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                                                  
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI, only for supervised behaviors)                
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse           
@@ -5339,7 +5341,7 @@ def get_roi_data(
     Args:
         coordinates (coordinates): deepOF project where the data is stored.
         table_dict (table_dict): table dict with information for ROi extraction. Can be supervised or unsupervised data.
-        roi_number (int): Number of the ROI that should be used for the plot (all behavior that occurs outside of the ROI gets excluded)       
+        roi_number (Union[int, List[int]]): Number (or list of numbers) of the ROI(s) that should be used for the plot (all behavior that occurs outside of the ROI(s) gets excluded)       
         animals_in_roi (list): List of ids of the animals that need to be inside of the active ROI. All frames in which any of the given animals are not inside of the ROI get excluded                                                  
         roi_mode (str): Determines how the rois should be applied to different behaviors. Options are "mousewise" (default, selected mice needs to be inside the ROI) and "behaviorwise" (only mice involved in a behavior need to be inside of the ROI, only for supervised behaviors)                
         in_roi_criterion (str): Criterion for in roi check, can be a single bodypart, a list of bodyparts or "all" bodyparts of a mouse          
@@ -5414,7 +5416,7 @@ def return_kovarova(
     coordinates: coordinates,
     supervised_annotations: table_dict,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     roi_mode: str = "mousewise",
     in_roi_criterion: str = "Center",
@@ -5481,7 +5483,7 @@ def plot_kovarova(
     coordinates: coordinates,
     supervised_annotations: table_dict,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     roi_mode: str = "mousewise",
     in_roi_criterion: str = "Center",
@@ -5576,7 +5578,7 @@ def return_supervised_summary(
     coordinates: coordinates,
     supervised_annotations: table_dict,
     # ROI functionality
-    roi_number: int = None,
+    roi_number: Union[int, List[int]] = None,
     animals_in_roi: list = None,
     roi_mode: str = "mousewise",
     in_roi_criterion: str = "Center",
