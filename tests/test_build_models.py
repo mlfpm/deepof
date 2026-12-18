@@ -2926,3 +2926,48 @@ def test_contrastive_config_defaults_and_ddp_hooks():
     assert fit_src.index("_build_lazy_parameters(") < fit_src.index("model = DDP(")
     tm_src = inspect.getsource(deepof.clustering.teacher_model)
     assert tm_src.count("make_loader(") == tm_src.count("ddp_shard=False")
+
+
+def test_contrastive_checkpoint_naming_and_prefetch_factor(tmp_path):
+    """Contrastive saves global best_model_val.pth and clean epoch_<n>.pth snapshots; prefetch_factor=0 with
+    num_workers>0 does not crash DataLoader."""
+    utils = deepof.clustering.model_utils_new
+    # prefetch_factor=0 with num_workers>0 resolves safely instead of raising ValueError/AssertionError
+    T, N = 16, 4
+    rng = np.random.default_rng(0)
+    pre = {"v0": (rng.normal(size=(8, T, 3 * N)).astype(np.float32), rng.normal(size=(8, T, N)).astype(np.float32),
+                  np.empty((0,)))}
+    ds = deepof.clustering.dataset.BatchDictDataset(pre, str(tmp_path), "pf_", h5_chunk_len=4)
+    loader_nw = ds.make_loader(batch_size=4, num_workers=2, prefetch_factor=0, iterable_for_h5=True)
+    loader_zw = ds.make_loader(batch_size=4, num_workers=0, prefetch_factor=0, iterable_for_h5=True)
+    assert loader_nw.prefetch_factor == 2
+    assert loader_zw.prefetch_factor is None  # num_workers == 0 unchanged
+    import inspect
+    for fn in (
+        deepof.clustering.teacher_model.extract_latents,
+        deepof.clustering.teacher_model.fit_nodes_pca,
+        deepof.clustering.teacher_model.extract_pca_edges_view,
+    ):
+        assert "prefetch_factor=0," not in inspect.getsource(fn)
+
+    train_loader, val_loader, adjacency, meta_info = _tiny_setup()
+
+    common_cfg = utils.CommonFitCfg(
+        output_path=str(tmp_path), epochs=10, latent_dim=4, n_components=4,
+        diag_max_batches=1, encoder_type="TCN", save_weights=True,
+    )
+    model_val, _, _, _ = deepof.clustering.training.fit_contrastive(
+        train_loader=train_loader, val_loader=val_loader, preprocessed_train={}, adjacency_matrix=adjacency,
+        meta_info=meta_info, common_cfg=common_cfg,
+        teacher_cfg=utils.TurtleTeacherCfg(use_turtle_teacher=False),
+        contrastive_cfg=utils.ContrastiveCfg(contrastive_window=12), writer=DummyWriter(),
+        device=torch.device("cpu"),
+    )
+    assert isinstance(model_val, deepof.clustering.models_new.ContrastivePT)
+    run_dir = tmp_path / "models" / "contrastive" / f"run_{common_cfg.run}"
+    assert (run_dir / "best_model_val.pth").is_file()
+    assert (run_dir / "epoch_9.pth").is_file()
+    assert not list(run_dir.glob("best_model_val_*.pth"))
+    assert "stage: best_val" in (run_dir / "best_model_val_info.txt").read_text()
+    assert "stage: epoch_9" in (run_dir / "epoch_9_info.txt").read_text()
+

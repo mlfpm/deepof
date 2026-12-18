@@ -165,8 +165,15 @@ def get_behavior_colors(behaviors: list, animal_ids: Union[list, pd.DataFrame]=N
 
         # append custom behaviors
         if custom_behaviors is not None:
+            palette = itertools.cycle(CUSTOM_BEHAVIOR_COLOR_MAP.values())
             supervised = [custom_behavior.name for custom_behavior in custom_behaviors] + supervised
-            supervised_colors.update({custom_behavior.name: custom_behavior.color[0] for custom_behavior in custom_behaviors})
+            supervised_colors.update({
+                custom_behavior.name: (
+                    next(palette) if custom_behavior.color is None
+                    else (custom_behavior.color if isinstance(custom_behavior.color, str) else custom_behavior.color[0])
+                )
+                for custom_behavior in custom_behaviors
+            })
 
     elif len(animal_ids)==1:
         supervised = [animal_ids[0] + "_" + behavior for behavior in single_behaviors]            
@@ -177,8 +184,15 @@ def get_behavior_colors(behaviors: list, animal_ids: Union[list, pd.DataFrame]=N
         
         # append custom behaviors
         if custom_behaviors is not None:
+            palette = itertools.cycle(CUSTOM_BEHAVIOR_COLOR_MAP.values())
             supervised = [animal_ids[0] + "_" + custom_behavior.name for custom_behavior in custom_behaviors] + supervised
-            supervised_colors.update({animal_ids[0] + "_" + custom_behavior.name: custom_behavior.color[0] for custom_behavior in custom_behaviors})
+            supervised_colors.update({
+                animal_ids[0] + "_" + custom_behavior.name: (
+                    next(palette) if custom_behavior.color is None
+                    else (custom_behavior.color if isinstance(custom_behavior.color, str) else custom_behavior.color[0])
+                )
+                for custom_behavior in custom_behaviors
+            })
 
     else:
         supervised, supervised_colors = generate_behavior_combinations(animal_ids,True,True,True, include_continuous, custom_behaviors)
@@ -1619,8 +1633,8 @@ def scale_units(coordinates, key, data, unit: str, target_distance: str = None, 
     Scale `data` from `unit` to requested target units and return (scaled, new_unit).
     `unit` can be "<u>" or "<u_num>/<u_den>", where each u is in TimeUnit or DistanceUnit.
     """
-    if unit is None:
-        return data, None
+    if unit is None or unit.strip().strip("[]").lower() in {"a.u.", "au", "arbitrary", "unitless"}:
+        return data, unit
 
     fps = float(coordinates._frame_rate)
     mm_to_px = coordinates._scales[key][2] / coordinates._scales[key][3]  # px per mm (per exp_id)
@@ -3123,6 +3137,7 @@ def _preprocess_kovarova(
             samples_max=samples_max,
             binary_units="fraction",
             include_continuous_behaviors = False,
+            save_table=False,
         )
         if exp_condition is None:
             exp_condition = coordinates.get_exp_condition_names[0]
@@ -3872,8 +3887,12 @@ def _return_supervised_summary(
         supervised_exp = get_dt(supervised_annotations, exp_id)
         for bin in multi_bin_info.keys():
 
-            conditions = coordinates.get_exp_conditions[exp_id].copy()
-            frame_row_info = conditions.reset_index(drop=True)
+            exp_conditions = coordinates.get_exp_conditions
+            if exp_conditions is not None and exp_id in exp_conditions and exp_conditions[exp_id] is not None:
+                conditions = exp_conditions[exp_id].copy()
+                frame_row_info = conditions.reset_index(drop=True)
+            else:
+                frame_row_info = pd.DataFrame(index=[0])
             frame_row_info.insert(0, "experiment_id", exp_id)
             if len(multi_bin_info) > 1:
                 frame_row_info.insert(0, "bin_number", bin)
@@ -3943,7 +3962,7 @@ def _return_supervised_summary(
                         False,
                         False,
                         [behavior],
-                        custom_behaviors=coordinates._custom_behaviors,
+                        custom_behaviors=None,
                     )
 
                     continuous_mean, converted_unit = deepof.visuals_utils.scale_units(

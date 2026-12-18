@@ -157,11 +157,16 @@ tutorials:
   artifacts:
     expose_as: "tutorials_report"
     paths:
-      - deepof_big_data_tutorial.ipynb
-      - deepof_preprocessing_tutorial.ipynb
-      - deepof_supervised_tutorial.ipynb
-      - deepof_unsupervised_tutorial.ipynb
-      - deepof_custom_labels_tutorial.ipynb
+      - big_data_output.ipynb
+      - behavior_output.ipynb
+      - preprocessing_output.ipynb
+      - supervised_output.ipynb
+      - unsupervised_output.ipynb
+      - custom_labels_output.ipynb
+      - roi_output.ipynb
+      - custom_behaviors_output.ipynb
+      - animal_conditions_output.ipynb
+      - model_types_output.ipynb
 
   image:
     name: lucasmiranda42/deepof

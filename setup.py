@@ -26,8 +26,8 @@ setuptools.setup(
         "Intended Audience :: Science/Research",
     ],
     python_requires=">=3.9,<3.12",
-    platform="Platform independent",
-    License="MIT",
+    platforms="Platform independent",
+    license="MIT",
     include_package_data=True,
     install_requires=install_requires,
 )

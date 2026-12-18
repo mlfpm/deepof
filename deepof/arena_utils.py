@@ -385,9 +385,10 @@ def get_arenas(
                     current_video_cap = cv2.VideoCapture(os.path.join(video_path, videos[key]))
                     h = int(current_video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                     w = int(current_video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    current_video_cap.release()
 
                     #scales[key] # already set
-                    arena_dists[key] = scales[key][1]
+                    arena_dists[key] = scales[key][2]
                     #arena_params[key] already set
                     video_resolution[key]=(h, w)
                 pbar.update()

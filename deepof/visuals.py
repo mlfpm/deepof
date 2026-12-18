@@ -1750,7 +1750,8 @@ def plot_transitions(
         )
 
     # Use seaborn to plot heatmaps across both conditions
-    if ax is None:
+    created_ax = (ax is None)
+    if created_ax:
         fig, ax = plt.subplots(
             1,
             (len(set(exp_conditions.values())) if exp_conditions is not None else 1),
@@ -1767,7 +1768,7 @@ def plot_transitions(
 
     if visualization == "networks":
 
-        for exp_condition, ax in iters:
+        for exp_condition, cur_ax in iters:
 
             if isinstance(grouped_transitions, dict):
                 G = nx.DiGraph(grouped_transitions[exp_condition])
@@ -1782,7 +1783,7 @@ def plot_transitions(
 
             nx.draw(
                 G,
-                ax=ax,
+                ax=cur_ax,
                 arrows=True,
                 with_labels=True,
                 node_size=500,
@@ -1794,7 +1795,7 @@ def plot_transitions(
                 pos=pos,
                 **kwargs,
             )
-            ax.set_title(exp_condition)
+            cur_ax.set_title(exp_condition)
 
     elif visualization == "heatmaps":
 
@@ -1802,7 +1803,7 @@ def plot_transitions(
             vmax=0.5 
         else:
             vmax=None
-        for exp_condition, ax in iters:
+        for exp_condition, cur_ax in iters:
 
             if isinstance(grouped_transitions, dict):
                 clustered_transitions = grouped_transitions[exp_condition]
@@ -1826,17 +1827,17 @@ def plot_transitions(
                 cmap="coolwarm",
                 vmin=0,
                 vmax=vmax,
-                ax=ax,
+                ax=cur_ax,
                 **kwargs,
             )
-            ax.set_title(exp_condition)
+            cur_ax.set_title(exp_condition)
             ticks = np.arange(len(reordered_columns)) + 0.5
-            ax.set_xticks(ticks)
-            ax.set_xticklabels(reordered_columns, rotation=90)
-            ax.set_yticks(ticks)
-            ax.set_yticklabels(reordered_columns, rotation=0)
+            cur_ax.set_xticks(ticks)
+            cur_ax.set_xticklabels(reordered_columns, rotation=90)
+            cur_ax.set_yticks(ticks)
+            cur_ax.set_yticklabels(reordered_columns, rotation=0)
 
-    if ax is None:
+    if created_ax:
 
         plt.tight_layout()
 
@@ -2210,7 +2211,8 @@ def plot_associations(
             associations=associations_prev-associations
 
     # Use seaborn to plot heatmaps across both conditions
-    if ax is None:
+    created_ax = (ax is None)
+    if created_ax:
         fig, ax = plt.subplots(
             1,
             1,
@@ -2240,7 +2242,7 @@ def plot_associations(
     ax.set_yticklabels(included_behaviors, rotation=0)
 
 
-    if ax is None:
+    if created_ax:
 
         plt.tight_layout()
 
@@ -4155,9 +4157,8 @@ def export_annotated_video(
     # set cluster names dependend on tab dict type (supervised or soft counts)
     if soft_counts is not None:
 
-        first_key=list(soft_counts.keys())[0]
-        if isinstance(soft_counts[first_key], dict):
-            soft_counts[first_key] = get_dt(soft_counts,first_key)
+        first_key = list(soft_counts.keys())[0]
+        first_n_cols = get_dt(soft_counts, first_key, only_metainfo=True)["num_cols"]
 
         if cluster_names is None or behaviors is None or len(cluster_names) != len(behaviors):
             cluster_names = behaviors
@@ -4191,7 +4192,7 @@ def export_annotated_video(
 
         # Reformat current tab into data table with cluster names as column names
         if soft_counts is not None:
-            all_cluster_names = ["Cluster_"+ str(k) for k in range(soft_counts[first_key].shape[1])]
+            all_cluster_names = ["Cluster_" + str(k) for k in range(first_n_cols)]
             cur_tab=pd.DataFrame(cur_tab,columns=all_cluster_names)
             if windows.get(experiment_id, 1) > 1:  # one row per frame, every row at the centre of its window
                 cur_tab = deepof.utils.frame_aligned(
@@ -4701,7 +4702,11 @@ def plot_behavior_trends(
 
                 data_snippet = None
                 if len(local_bin_info["time"]) > 0:
-                    data_snippet=data_set.iloc[local_bin_info["time"]]
+                    data_snippet = (
+                        data_set.iloc[local_bin_info["time"]]
+                        if isinstance(data_set, pd.DataFrame)
+                        else data_set[local_bin_info["time"]]
+                    )
                     if plot_type == "unsupervised" and roi_number is not None:
                         data_snippet=get_unsupervised_behaviors_in_roi(cur_unsupervised=data_snippet, local_bin_info=local_bin_info,animal_ids=animals_in_roi)
                     elif plot_type == "supervised" and roi_number is not None:
@@ -4712,7 +4717,11 @@ def plot_behavior_trends(
                         behavior_timebin = np.nan
                     else:
                         if plot_type == "unsupervised":
-                            vals = data_snippet[:, cluster_idx]
+                            vals = (
+                                data_snippet.iloc[:, cluster_idx]
+                                if isinstance(data_snippet, pd.DataFrame)
+                                else data_snippet[:, cluster_idx]
+                            )
                         else:
                             vals = data_snippet[column]
 

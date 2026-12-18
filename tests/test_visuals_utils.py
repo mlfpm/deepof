@@ -1346,3 +1346,123 @@ def test_plot_transitions_network_width_capped():
     assert max(widths + patch_widths) <= 10.01
     plt.close(fig)
 
+
+def test_plot_transitions_ax_none_runs_tight_layout(monkeypatch):
+    """Loop variable inside plot_transitions must not shadow outer ax=None so tight_layout executes."""
+    coords = create_project(
+        "test_multi_topview",
+        animal_ids=["B", "W"],
+        exp_conditions={"test": pd.DataFrame({"CSDS": ["a"]}), "test2": pd.DataFrame({"CSDS": ["b"]})},
+    )
+    supervised = coords.supervised_annotation()
+    calls = []
+    monkeypatch.setattr(plt, "tight_layout", lambda *a, **kw: calls.append("tight_layout"))
+    monkeypatch.setattr(plt, "show", lambda *a, **kw: None)
+    deepof.visuals.plot_transitions(
+        coords,
+        supervised_annotations=supervised,
+        exp_condition="CSDS",
+        visualization="networks",
+        silence_diagonal=False,
+        save=False,
+    )
+    assert calls == ["tight_layout"]
+    plt.close("all")
+
+
+def test_plot_behavior_trends_unsupervised():
+    """plot_behavior_trends works on ndarray soft_counts without calling DataFrame.iloc."""
+    coords = create_project(
+        "test_single_topview",
+        exp_conditions={"test": pd.DataFrame({"CSDS": ["a"]}), "test2": pd.DataFrame({"CSDS": ["b"]})},
+    )
+    n_rows = {k: len(v) for k, v in coords._tables.items()}
+    soft_counts = TableDict(
+        {k: np.tile([0.8, 0.2], (n_rows[k], 1)) for k in n_rows},
+        typ="soft_counts",
+    )
+    fig, ax = plt.subplots()
+    deepof.visuals.plot_behavior_trends(
+        coords,
+        soft_counts=soft_counts,
+        behaviors_to_plot=["Cluster_0"],
+        exp_condition="CSDS",
+        N_time_bins=4,
+        ax=np.array([ax]),
+        save=False,
+    )
+    assert len(ax.lines) >= 2
+    plt.close(fig)
+
+
+def test_export_annotated_video_duckdb_non_mutating(tmp_path, monkeypatch):
+    """_determine_behaviors_to_process handles DuckDB columns=[] and export_annotated_video does not mutate soft_counts."""
+    coords = create_project("test_single_topview", project_path=str(tmp_path))
+    soft_counts = {}
+    for k, v in coords._tables.items():
+        os.makedirs(tmp_path / k, exist_ok=True)
+        soft_counts[k] = deepof.data_loading.save_dt(
+            np.tile([0.7, 0.3], (len(v), 1)),
+            os.path.join(tmp_path, k, f"{k}_soft_counts"),
+            True,
+        )
+    first_key = list(soft_counts.keys())[0]
+    avail, selected, renamed = deepof.export_video._determine_behaviors_to_process(soft_counts, None, None)
+    assert avail == selected == renamed == ["Cluster_0", "Cluster_1"]
+
+    called = {}
+    def fake_output_videos_per_cluster(*args, **kwargs):
+        called["ok"] = True
+
+    monkeypatch.setattr(deepof.visuals, "output_videos_per_cluster", fake_output_videos_per_cluster)
+    deepof.visuals.export_annotated_video(coords, soft_counts=soft_counts)
+    assert called.get("ok") is True
+    assert isinstance(soft_counts[first_key], dict)
+
+
+def test_supervised_summary_and_custom_colors_edge_cases(tmp_path):
+    """_return_supervised_summary handles exp_conditions=None and custom 'a.u.' units without duplicating columns,
+    and get_behavior_colors preserves full hex strings and handles None colors."""
+    from deepof.annotation_utils import Behavior_output, Behavior_scope, DeepOF_behavior
+
+    coords = create_project("test_single_topview", project_path=str(tmp_path))
+    coords._exp_conditions = None
+    custom_au = DeepOF_behavior(
+        name="custom-au",
+        scope=Behavior_scope.INDIVIDUAL,
+        output_type=Behavior_output.CONTINUOUS,
+        compute=lambda ctx, aid: np.ones(len(ctx.raw_coords), dtype=float),
+        unit="a.u.",
+        color="#123456",
+    )
+    custom_none = DeepOF_behavior(
+        name="custom-none",
+        scope=Behavior_scope.INDIVIDUAL,
+        output_type=Behavior_output.BINARY,
+        compute=lambda ctx, aid: np.zeros(len(ctx.raw_coords), dtype=bool),
+        color=None,
+    )
+    coords._custom_behaviors = [custom_au, custom_none]
+    coords._custom_continuous_behavior_names = ["custom-au"]
+    supervised = coords.supervised_annotation(custom_behaviors=coords._custom_behaviors)
+
+    summary = deepof.visuals_utils._return_supervised_summary(
+        coords, supervised, N_time_bins=1, include_continuous_behaviors=True, save_table=False
+    )
+    assert "experiment_id" in summary.columns
+    assert "custom-au_mean [a.u.]" in summary.columns
+    assert list(summary.columns).count("custom-au_mean [a.u.]") == 1
+
+    colors_none = deepof.visuals_utils.get_behavior_colors(
+        ["custom-au", "custom-none"], animal_ids=None, include_continuous=True, custom_behaviors=coords._custom_behaviors
+    )
+    assert colors_none[0] == "#123456"
+    assert len(colors_none[1]) > 1 and colors_none[1].startswith("#")
+
+    colors_one = deepof.visuals_utils.get_behavior_colors(
+        ["B_custom-au", "B_custom-none"], animal_ids=["B"], include_continuous=True, custom_behaviors=coords._custom_behaviors
+    )
+    assert colors_one[0] == "#123456"
+    assert len(colors_one[1]) > 1 and colors_one[1].startswith("#")
+
+

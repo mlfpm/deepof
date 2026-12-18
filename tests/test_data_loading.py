@@ -227,3 +227,30 @@ def test_data_manager_save_without_time_meta_primary_key(tmp_path):
         loaded = manager.load("tbl", load_index=True)
         assert list(loaded.index) == ["00:00:00", "00:00:00.040000", "00:00:00.080000"]
 
+
+def test_suppress_warning_respects_contextvar_dynamically():
+    """_suppress_warning checks suppress_warnings_context at call time, not import time."""
+    import warnings
+    from deepof.config import suppress_warnings_context
+    from deepof.data_loading import _suppress_warning
+
+    @_suppress_warning(["expected test warning"])
+    def emit():
+        warnings.warn("expected test warning", UserWarning)
+
+    token = suppress_warnings_context.set(False)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            emit()
+        assert any("expected test warning" in str(w.message) for w in caught)
+
+        suppress_warnings_context.set(True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            emit()
+        assert not caught
+    finally:
+        suppress_warnings_context.reset(token)
+
+

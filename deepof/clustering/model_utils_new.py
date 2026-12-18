@@ -694,7 +694,7 @@ def recompute_edges(
 def ckpt_paths(model_name: str, common_cfg : CommonFitCfg):
     ckpt_dir = os.path.join(common_cfg.output_path, "models", model_name.lower(), f"run_{common_cfg.run}")
     os.makedirs(ckpt_dir, exist_ok=True)
-    best_val_path = os.path.join(ckpt_dir, "best_model_val")
+    best_val_path = os.path.join(ckpt_dir, "best_model_val.pth")
     best_score_path = os.path.join(ckpt_dir, "best_model_score.pth")
     teacher_init_path = os.path.join(ckpt_dir, "model_teacher_init.pth")
     return ckpt_dir, best_val_path, best_score_path, teacher_init_path

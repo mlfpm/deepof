@@ -746,6 +746,10 @@ class BatchDictDataset:
             gen = torch.Generator()
             gen.manual_seed(int(seed))
 
+        resolved_prefetch = (
+            prefetch_factor if (prefetch_factor is not None and prefetch_factor > 0) else 2
+        ) if num_workers > 0 else None
+
         memory = None
         if in_memory and shuffle and iterable_for_h5 and not bootstrap_training:
             memory = self.load_arrays()
@@ -781,7 +785,7 @@ class BatchDictDataset:
                 num_workers=num_workers,
                 pin_memory=pin_memory,
                 persistent_workers=persistent_workers,
-                prefetch_factor=prefetch_factor if num_workers > 0 else None,
+                prefetch_factor=resolved_prefetch,
                 generator=gen,
             )
         else:
@@ -793,7 +797,7 @@ class BatchDictDataset:
                 num_workers=num_workers,
                 pin_memory=pin_memory,
                 persistent_workers=persistent_workers,
-                prefetch_factor=prefetch_factor if num_workers > 0 else None,
+                prefetch_factor=resolved_prefetch,
                 generator=gen,
             )
 

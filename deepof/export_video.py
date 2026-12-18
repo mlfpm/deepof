@@ -140,7 +140,7 @@ def _determine_behaviors_to_process(
     if isinstance(behaviors, str):
         return [behaviors]
     meta_info = get_dt(behavior_dict, list(behavior_dict.keys())[0], only_metainfo=True)
-    if meta_info.get('columns') is None:
+    if not meta_info.get('columns'):
         available_behaviors = ["Cluster_"+ str(k) for k in range(meta_info.get('num_cols'))]
     else:
         available_behaviors = meta_info.get('columns')

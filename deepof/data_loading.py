@@ -25,14 +25,13 @@ def _identity_decorator(fn):
 # DEFINE WARNINGS FUNCTION
 def _suppress_warning(warn_messages, do_what=None):
 
-    if not suppress_warnings_context.get():
-        return _identity_decorator
-    
     if do_what is None:
         do_what=["ignore"]*len(warn_messages)
     
     def somedec_outer(fn):
         def somedec_inner(*args, **kwargs):
+            if not suppress_warnings_context.get():
+                return fn(*args, **kwargs)
             # Some warnings do not get filtered when record is not True
             with warnings.catch_warnings(record=True) as caught_warnings:
                 for k in range(0, len(warn_messages)):

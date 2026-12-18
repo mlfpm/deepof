@@ -1310,3 +1310,20 @@ def test_coordinates_save_arena_data(tmp_path):
         video_resolution=prun._video_resolution,
     )
     assert out_path.is_file()
+
+
+def test_deep_unsupervised_embedding_forwards_save_weights(tmp_path, monkeypatch):
+    """save_weights is forwarded directly unless legacy save_checkpoints overrides it."""
+    prun = create_project("test_single_topview", project_path=str(tmp_path))
+    recorded = []
+
+    def fake_train(**kwargs):
+        recorded.append(kwargs["save_weights"])
+        return None, None, None, None
+
+    monkeypatch.setattr(deepof.clustering.training, "train_deepof_model", fake_train)
+    prun.deep_unsupervised_embedding(({}, {}), np.eye(2), save_weights=False)
+    prun.deep_unsupervised_embedding(({}, {}), np.eye(2), save_weights=True, save_checkpoints=False)
+    prun.deep_unsupervised_embedding(({}, {}), np.eye(2))
+    assert recorded == [False, False, True]
+

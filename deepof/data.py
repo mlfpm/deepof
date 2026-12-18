@@ -4428,7 +4428,7 @@ class Coordinates:
                 ),
                 data_path=os.path.join(self._project_path, self._project_name, 'Tables'),
                 pretrained=pretrained,
-                save_weights=save_checkpoints,
+                save_weights=save_weights if save_checkpoints is None else save_checkpoints,
                 run=run,
                 kl_annealing_mode=kl_annealing_mode,
                 kl_warmup=kl_warmup,

@@ -1921,7 +1921,6 @@ def fit_VQVAE(
 
     # Set up best-val and best-score saving
     _, best_path_val, best_path_score, _ = ckpt_paths("vqvae", common_cfg=common_cfg)
-    best_path_val += ".pth"  # the prefix of the contrastive best_model_val_<epoch>.pth
     best_val = float("inf")
     best_score = -float("inf")
     best_score_val = float("inf")
@@ -2044,6 +2043,7 @@ def fit_VQVAE(
         if improved_score and epoch > score_start_epoch: # pragma: no cover
             best_score = score_value
             best_score_val = v_total
+            best_score_view_proj = rebuild_spec.get("view_projection")
             if common_cfg.save_weights and is_main:
                 save_model_info(
                     best_path_score,
@@ -2511,7 +2511,9 @@ def fit_contrastive(
     lr_scheduler = SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_steps])
 
     # Set up best-val and best-score saving
-    _, best_path_val, best_path_score, _ = ckpt_paths("contrastive", common_cfg=common_cfg)
+    ckpt_dir, best_path_val, best_path_score, _ = ckpt_paths("contrastive", common_cfg=common_cfg)
+    best_val_view_proj = None
+    best_score_view_proj = None
     best_val = float("inf")
     best_score = -float("inf")
     best_score_val = float("inf")
@@ -2639,27 +2641,34 @@ def fit_contrastive(
             rebuild_spec["view_projection"] = deepof.clustering.model_utils_new.view_projection_of(
                 regression_head, regression_views)
 
-        # Save best model based on total validation loss
-        if v_total < best_val or (np.mod(epoch+1, 10)==0 and epoch>0):
-            if v_total < best_val:
-                best_val = v_total
+        ckpt_meta = dict(
+            epoch=epoch,
+            train_steps=(epoch + 1) * len(train_loader),
+            val_total=v_total,
+            score_value=None,
+            common_cfg=common_cfg,
+            teacher_cfg=teacher_cfg,
+            contrastive_cfg=contrastive_cfg,
+            model=unwrap_dp(model),
+            log_summary=log_summary,
+            rebuild_spec=rebuild_spec,
+            save_weights=common_cfg.save_weights,
+        )
+
+        # Save global best model based on total validation loss
+        if v_total < best_val:
+            best_val = v_total
+            best_val_view_proj = rebuild_spec.get("view_projection")
             if common_cfg.save_weights and is_main:
-                save_model_info(
-                    best_path_val+"_"+str(epoch)+".pth",
-                    stage="best_val",
-                    epoch=epoch,
-                    train_steps=(epoch + 1) * len(train_loader),
-                    val_total=v_total,
-                    score_value=None,
-                    common_cfg=common_cfg,
-                    teacher_cfg=teacher_cfg,
-                    contrastive_cfg=contrastive_cfg,
-                    model=unwrap_dp(model),
-                    log_summary=log_summary,
-                    rebuild_spec=rebuild_spec,
-                    save_weights=common_cfg.save_weights,
-                )
+                save_model_info(best_path_val, stage="best_val", **ckpt_meta)
                 print(f"  Saved best VAL model -> {best_path_val} (val: {best_val:.4f})")
+
+        # Save periodic epoch snapshot
+        if (epoch + 1) % 10 == 0 and epoch > 0:
+            if common_cfg.save_weights and is_main:
+                epoch_path = os.path.join(ckpt_dir, f"epoch_{epoch}.pth")
+                save_model_info(epoch_path, stage=f"epoch_{epoch}", **ckpt_meta)
+                print(f"  Saved periodic checkpoint -> {epoch_path} (val: {v_total:.4f})")
 
         # Save best model based on model balance and certainty score
         improved_score = (
@@ -2673,6 +2682,7 @@ def fit_contrastive(
         if improved_score and epoch > score_start_epoch: # pragma: no cover
             best_score = score_value
             best_score_val = v_total
+            best_score_view_proj = rebuild_spec.get("view_projection")
             if common_cfg.save_weights and is_main:
                 save_model_info(
                     best_path_score,
@@ -2719,8 +2729,13 @@ def fit_contrastive(
     model_val, model_score = load_best_checkpoints(
         model, best_path_val, best_path_score, device, common_cfg.save_weights
     )
-    for trained in (model, model_val, model_score):  # contrastive models: all three hold the weights of the last epoch
-        unwrap_dp(trained).view_projection = rebuild_spec.get("view_projection")
+    unwrap_dp(model).view_projection = rebuild_spec.get("view_projection")
+    unwrap_dp(model_val).view_projection = (
+        best_val_view_proj if best_val_view_proj is not None else rebuild_spec.get("view_projection")
+    )
+    unwrap_dp(model_score).view_projection = (
+        best_score_view_proj if best_score_view_proj is not None else rebuild_spec.get("view_projection")
+    )
 
     if writer:
         writer.flush()
@@ -2884,7 +2899,6 @@ def fit_VADE(
 
     # VaDE unified checkpoint paths
     _, best_path_val, best_path_score, teacher_init_path = ckpt_paths("vade", common_cfg=common_cfg)
-    best_path_val += ".pth"  # the prefix of the contrastive best_model_val_<epoch>.pth
 
     tau_star = None
     teacher_init_model = None  # returned as 3rd output
