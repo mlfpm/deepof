@@ -49,8 +49,17 @@ def _scale_and_save_arena_data(coordinates: Union[project, coordinates], arena_p
     arena_params_complete, roi_dicts_complete, scales_to_save = _cut_to_complete(arena_params, roi_dicts, scales)
     arena_params_to_save = _scale_arenas_to_mm(arena_params_complete, scales_to_save)
     roi_dicts_to_save = _scale_rois_to_mm(roi_dicts_complete, scales_to_save)
-    # Save arena data seperately    
-    coordinates.save_arena_data(os.path.join(coordinates.project_path, coordinates.project_name, "Coordinates", "arena_data_part.pkl"), arena_params_to_save, roi_dicts_to_save, scales_to_save, video_resolution)
+    # Handle both Project (project_path/project_name) and Coordinates (_project_path/_project_name)
+    proj_path = getattr(coordinates, "project_path", None) or getattr(coordinates, "_project_path", ".")
+    proj_name = getattr(coordinates, "project_name", None) or getattr(coordinates, "_project_name", "")
+    # Save arena data seperately
+    coordinates.save_arena_data(
+        os.path.join(proj_path, proj_name, "Coordinates", "arena_data_part.pkl"),
+        arena_params_to_save,
+        roi_dicts_to_save,
+        scales_to_save,
+        video_resolution,
+    )
 
 
 def get_arenas(
@@ -454,11 +463,13 @@ def _cut_to_complete(arena_params, roi_dicts, scales):
     """retains only entries with complete information in all of arena_params, roi_dicts, and scales"""
     arena_params_complete, roi_dicts_complete, scales_complete = {}, {}, {}
     for key in arena_params.keys():
-        if len(arena_params[key]) > 0 and scales[key] is not None:
+        if len(arena_params[key]) > 0 and scales.get(key) is not None:
             arena_params_complete[key] = arena_params[key]
             scales_complete[key] = scales[key]
-       
-    return arena_params_complete, roi_dicts, scales_complete
+            if roi_dicts is not None and key in roi_dicts:
+                roi_dicts_complete[key] = roi_dicts[key]
+
+    return arena_params_complete, roi_dicts_complete, scales_complete
 
 def _scale_arenas_to_mm(arena_params, scales):
     """Scales arenas from pixel to mm"""

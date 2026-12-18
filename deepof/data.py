@@ -402,6 +402,44 @@ def _merge_animal_conditions(old: dict, new: dict, exp_conditions: dict):
     return merged
 
 
+def _save_arena_data(
+    arena_path: str,
+    arena_params: dict = None,
+    roi_dicts: dict = None,
+    scales: dict = None,
+    video_resolution: dict = None,
+) -> None:
+    """Persist ROI dictionaries, arena parameters, and scales to a pickle file."""
+    arena_path = Path(arena_path)
+    arena_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # All three must share identical first-level keys
+    k1, k2 = set(arena_params.keys()), set(scales.keys())
+    # non-empty roi keys
+    k_rois = (
+        k2
+        if roi_dicts is None
+        else {key for key in roi_dicts.keys() if 1 in roi_dicts[key] and len(roi_dicts[key][1]) > 0}
+    )
+    if not (k1 == k2):  # pragma: no cover
+        raise ValueError(
+            "First-level (video) keys must be identical for arena_params, and scales (each arena needs a scale)."
+        )
+    if not (k_rois <= k1):
+        raise ValueError(
+            "If ROIS are present, each ROI needs to have an arena for the same key!."
+        )
+    roi_dicts_save = {key: roi_dicts[key] for key in k_rois}
+    payload = {
+        "roi_dicts": roi_dicts_save,
+        "arena_params": arena_params,
+        "scales": scales,
+        "video_resolution": video_resolution,
+    }
+    with arena_path.open("wb") as f:
+        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+
 class Project:
     """Class for loading and preprocessing motion tracking data of individual and multiple animals.
 
@@ -846,30 +884,7 @@ class Project:
             scales (dict) scaling info.
 
         """
-        arena_path = Path(arena_path)
-        arena_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # All three must share identical first-level keys
-        k1, k2 = set(arena_params.keys()), set(scales.keys())
-        # non-empty roi keys
-        k_rois = k2 if roi_dicts is None else set([key for key in roi_dicts.keys() if 1 in roi_dicts[key] and len(roi_dicts[key][1])>0])
-        if not (k1 == k2): # pragma: no cover
-            raise ValueError(
-                "First-level (video) keys must be identical for arena_params, and scales (each arena needs a scale)."
-            )
-        if not (k_rois <= k1):
-            raise ValueError(
-                "If ROIS are present, each ROI needs to have an arena for the same key!."
-            )
-        roi_dicts_save={}
-        for key in k_rois:
-            roi_dicts_save[key] = roi_dicts[key]
-
-
-        payload = {"roi_dicts": roi_dicts_save, "arena_params": arena_params, "scales": scales, "video_resolution": video_resolution}
-
-        with arena_path.open("wb") as f:
-            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        _save_arena_data(arena_path, arena_params, roi_dicts, scales, video_resolution)
 
 
     def load_arena_data(
@@ -3353,6 +3368,17 @@ class Coordinates:
         else:
             with open(pkl_out, "wb") as handle:
                 pickle.dump(file, handle, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def save_arena_data(
+        self,
+        arena_path: str,
+        arena_params: dict = None,
+        roi_dicts: dict = None,
+        scales: dict = None,
+        video_resolution: dict = None,
+    ) -> None:
+        """Save ROI dictionaries, arena parameters, and scales as a single pickle file."""
+        _save_arena_data(arena_path, arena_params, roi_dicts, scales, video_resolution)
 
 
     def _available_bodyparts(self) -> set:

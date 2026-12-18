@@ -1284,3 +1284,27 @@ def test_get_graph_dataset_contrastive_defaults():
     assert not legacy_meta.get("per_animal") and legacy_meta["center"] == "arena" and legacy_meta["align"] is None
     assert legacy_meta["align_per_window"] is False
     assert isinstance(legacy_tabs, deepof.data.TableDict)
+
+
+def test_coordinates_save_arena_data(tmp_path):
+    """Coordinates.save_arena_data and _scale_and_save_arena_data work on Coordinates objects during edit_arenas."""
+    prun = create_project("test_multi_topview", animal_ids=["B", "W"], project_path=str(tmp_path))
+    key = list(prun._tables.keys())[0]
+    deepof.arena_utils._scale_and_save_arena_data(
+        prun,
+        {key: prun._arena_params[key]},
+        {key: prun._roi_dicts[key]},
+        {key: prun._scales[key]},
+        {key: prun._video_resolution[key]},
+    )
+    part_path = os.path.join(prun._project_path, prun._project_name, "Coordinates", "arena_data_part.pkl")
+    assert os.path.isfile(part_path)
+    out_path = tmp_path / "arena_out.pkl"
+    prun.save_arena_data(
+        str(out_path),
+        arena_params=prun._arena_params,
+        roi_dicts=prun._roi_dicts,
+        scales=prun._scales,
+        video_resolution=prun._video_resolution,
+    )
+    assert out_path.is_file()
