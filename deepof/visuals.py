@@ -1774,6 +1774,9 @@ def plot_transitions(
             else:
                 G = nx.DiGraph(grouped_transitions)
             weights = [G[u][v]["weight"] * 10 for u, v in G.edges()]
+            max_w = max(weights, default=0.0)
+            if max_w > 10.0:
+                weights = [w * (10.0 / max_w) for w in weights]
 
             pos = nx.spring_layout(G, scale=1, center=None, dim=2, seed=0)
 

@@ -212,6 +212,7 @@ Advanced usage
 --------------
 * `Using custom labelling schemes <tutorial_notebooks/deepof_custom_labels_tutorial.ipynb>`_
 * `Using regions of interest <tutorial_notebooks/deepof_roi_tutorial.ipynb>`_
+* `Using animal-level experimental conditions <tutorial_notebooks/deepof_animal_conditions_tutorial.ipynb>`_
 * `Defining and using your own behaviors <tutorial_notebooks/deepof_custom_behaviors_tutorial.ipynb>`_
 * `Working with big datasets <tutorial_notebooks/deepof_big_data_tutorial.ipynb>`_
 * `Training different types of models <tutorial_notebooks/deepof_model_types_tutorial.ipynb>`_

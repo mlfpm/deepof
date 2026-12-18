@@ -8,21 +8,24 @@ Changelog
 Added
 -------
 - Added Target-Guided SoftCLT contrastive training (``contrastive_loss_function="softclt"``) with a 48-D shared bottleneck and equal-weight multi-view regression teacher (edges, angles, kinematics, and proximity-faded social context).
-- Added per-animal egocentric window preprocessing (``per_animal=True``, ``align_per_window=True``, ``include_angles=True``, ``include_kinematics=True``) in ``Coordinates.get_graph_dataset``.
+- Added per-animal egocentric window preprocessing (``per_animal=True``, ``align_per_window=True``, ``include_angles=True``, ``include_kinematics=True``) in ``Coordinates.get_graph_dataset``, along with ``frame_mask``, ``downsample_windows``, and ``centered_speed`` in ``Coordinates.get_coords``.
 - Added modularity clustering with Viterbi decoding (``softcounts_extraction_method="modularity"``, ``M_gates=1``) and optional multi-seed consensus modularity clustering (``softcounts_extraction_method="consensus"`` in ``embedding_per_video`` / ``soft_counts_from_embeddings`` and ``deepof.post_hoc.get_contrastive_soft_counts_consensus``), with automatic cluster-count selection (``K* = median(max_q)``).
 - Added VICReg (``vicreg``) and optional experimental paper-ablation options (``vamp2``, ``lejepa``, ``include_occlusion_view``, ``zero_mask_imputed``, ``slow_dim``; all disabled by default) for contrastive models.
-- Added custom labelling-scheme / skeleton utilities and GUI modules (``deepof.skeleton``, ``deepof.custom_gui``, ``deepof.conditions``).
-- Added input option ``animal_presence_threshold`` to adjust the likelihood threshold at which animals are considered visible.
-- Added ``Coordinates.subset_experiments`` to copy a project containing only selected experiments.
-- Added automatic scale adjustment (with notification) when loading arena data whose scale deviates from the current project.
-- Added new clustering plot for supervised behaviors and additional binning options in ``return_supervised_summary``.
+- Added animal-level experimental conditions (``deepof.conditions``): ``load_exp_conditions`` now accepts an ``animal_id`` column, with ``get_animal_conditions``, ``pair_policy`` in ``plot_enrichment``, ``condition_source`` in video-level plots (``plot_embeddings``, ``plot_transitions``, ``plot_stationary_entropy``, ``plot_distance_between_conditions``), and ``level="animal"`` in ``get_condition_values`` and ``subset_experiments``, plus a new tutorial (``deepof_animal_conditions_tutorial.ipynb``).
+- Added custom labelling-scheme / skeleton utilities and GUI modules (``deepof.skeleton``, ``deepof.custom_gui``).
+- Added ``outlier_test="spike"`` (``deepof.utils.spike_mask``) to target single/short-frame tracking jumps without flagging genuine fast movement, and ``animal_presence_threshold`` to configure animal visibility filtering.
+- Added ``Coordinates.subset_experiments`` to copy a project containing only selected experiments, and exposed ``save_arena_data`` on ``Coordinates`` alongside ``Project``.
+- Added ``plot_kovarova`` / ``return_kovarova`` behavioral profile clustering plots and ``bin_size`` / ``bin_step`` / ``binary_units`` options in ``return_supervised_summary``.
 
 Changed
 -------
-- Aligned end-to-end unsupervised defaults across preprocessing (``get_graph_dataset``), model training (``CommonFitCfg`` / ``TurtleTeacherCfg`` / ``ContrastiveCfg`` via ``resolve_model_configs``), and post-hoc clustering (``embedding_per_video``, ``cluster_number_selection``) to the finalized Contrastive + modularity recipe.
+- Aligned end-to-end unsupervised defaults across preprocessing (``get_graph_dataset``), model training (``CommonFitCfg`` / ``TurtleTeacherCfg`` / ``ContrastiveCfg`` via ``resolve_model_configs``), and post-hoc clustering (``embedding_per_video``, ``cluster_number_selection``) to the finalized Contrastive + modularity recipe, and updated the tutorial notebooks and pretrained tutorial assets accordingly.
 - Updated graph encoder input layout to per-node time series (``input_layout="nodes"``) while preserving automatic ``"legacy"`` compatibility for 0.9.0 checkpoints.
 - Exposed additional TCN and contrastive training options via config dataclasses and ``train_deepof_model``; encoder and model name inputs are no longer case sensitive.
+- Updated ``_apply_optional_transforms`` ordering so outlier removal and imputation run before ``smooth_mult_trajectory`` (which now smooths finite stretches without spreading ``NaN``s) and wired ``Project.interpolation_limit`` to ``MouseTrackingImputer``.
 - Upgraded arena loading to adopt scaling from the new project (notifying on scale differences) and to allow partially matching keys for completing ROI labelling.
+- Improved ``plot_shap_swarm_per_cluster(..., cluster="all")`` with an ordered cluster colorbar for multi-class clusters, and strided UMAP fitting in ``compute_UMAP`` / ``animate_skeleton`` to avoid trajectory tangling.
+- Rescaled ``plot_transitions(..., visualization="networks")`` edge widths when normalized weights exceed ``1.0`` so self-loops no longer overwhelm the graph.
 - Updated arena video export to display continuous behavior values when detected, and changed the "no behavior" error in ``plot_behavior_trends`` to a warning.
 - Added minimum movement threshold to distance measurement and extended plotting functions to accept lists of ROI numbers (combined with OR logic).
 - Cleaned and aligned runtime dependency constraints across ``requirements.txt``, ``setup.py``, and ``pyproject.toml`` for Python 3.10/3.11 compatibility.
@@ -35,7 +38,9 @@ Removed
 Bug Fixes
 ---------
 - Fixed ``filter_short_bouts`` (``min_bout_duration=None``) so boolean masks average over ``True`` bouts only instead of including ``False`` gaps.
+- Fixed ``mouse_in_roi`` so bodypart lists / ``"all"`` require all specified bodyparts to lie inside the same ROI rather than split across multiple ROIs, and fixed ``plot_heatmaps`` crashing when given a list of ROI numbers.
 - Fixed ``Coordinates.edit_arenas`` so projects are only saved when ``overwrite_old=True``, arena images update outside the per-key loop, and stored coordinate/distance/area tables are rescaled cleanly when arena scale changes.
+- Fixed DuckDB portability and locking: added ``_rebase_duckdb_paths`` on project load, lock retry waiting in ``DataManager._connect_waiting_for_lock``, and ``DELETE`` + ``INSERT`` in ``DataManager.save`` when ``_dm_time_meta`` lacks a primary key.
 - Fixed DistributedDataParallel (DDP) training in ``fit_contrastive`` (materialize lazy CensNet parameters before DDP wrapping) and ``teacher_model.py`` (pass ``ddp_shard=False`` to teacher data loaders).
 - Fixed silent ``loss_space`` fallback in ``train_deepof_model`` and removed duplicated default definitions across training entry points.
 - Fixed all-NaN video dropping in preprocessing when derived kinematics/social columns are present.

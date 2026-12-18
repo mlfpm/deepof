@@ -1323,3 +1323,26 @@ def test_plot_heatmaps_multi_roi():
     assert len(ax.patches) >= 1
     plt.close(fig)
 
+
+def test_plot_transitions_network_width_capped():
+    """plot_transitions network edge widths stay <= 10 pt even when supervised diagonal counts exceed 1.0."""
+    coords = create_project(
+        "test_multi_topview",
+        animal_ids=["B", "W"],
+        exp_conditions={"test": pd.DataFrame({"CSDS": ["a"]}), "test2": pd.DataFrame({"CSDS": ["b"]})},
+    )
+    supervised = coords.supervised_annotation()
+    fig, axes = plt.subplots(1, 2)
+    deepof.visuals.plot_transitions(
+        coords,
+        supervised_annotations=supervised,
+        exp_condition="CSDS",
+        visualization="networks",
+        silence_diagonal=False,
+        ax=axes,
+    )
+    widths = [lw for ax in axes for c in ax.collections for lw in np.atleast_1d(c.get_linewidth())]
+    patch_widths = [p.get_linewidth() for ax in axes for p in ax.patches]
+    assert max(widths + patch_widths) <= 10.01
+    plt.close(fig)
+
