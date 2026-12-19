@@ -445,3 +445,23 @@ def test_annotation_consistency(test_case,bodypart_graph):
         for key in cmp_dict.keys():
             assert np.abs(np.sum(prun['test'][key])-cmp_dict[key]) < 1e-5
 """
+
+
+def test_legacy_immobility_speed_names():
+    """The pretrained immobility classifier gets the speed names of its training: up to the align body part, every
+    speed under the name of the next body part in alphabetical order ("Center_speed" = speed of Spine_1)."""
+    parts = ["Center", "Left_ear", "Nose", "Spine_1", "Spine_2", "Tail_base"]
+    X = pd.DataFrame([[float(i) for i in range(len(parts))] + [9.0]],
+                     columns=[f"B_{p}_speed" for p in parts] + ["('B_Nose', 'B_Center')_raw"])
+    bodyparts = [f"{a}_{p}" for a in ("B", "W") for p in parts]
+    legacy = deepof.annotation_utils.legacy_immobility_speed_names(X, bodyparts, "B_", "Center", "Spine_1")
+    true = dict(zip(parts, range(len(parts))))
+    assert legacy.loc[0, "B_Center_speed"] == true["Spine_1"] and legacy.loc[0, "B_Left_ear_speed"] == true["Center"]
+    assert legacy.loc[0, "B_Nose_speed"] == true["Left_ear"] and legacy.loc[0, "B_Spine_1_speed"] == true["Nose"]
+    assert legacy.loc[0, "B_Spine_2_speed"] == true["Spine_2"] and legacy.loc[0, "B_Tail_base_speed"] == true["Tail_base"]
+    assert legacy.loc[0, "('B_Nose', 'B_Center')_raw"] == 9.0 and set(legacy.columns) == set(X.columns)
+    # an align body part that is not in the table falls back to Spine_1, as align_deepof_kinematics_with_unsupervised_labels
+    assert legacy.equals(deepof.annotation_utils.legacy_immobility_speed_names(X, bodyparts, "B_", "Center", "Paw"))
+    no_align = X.drop(columns=["B_Spine_1_speed"]).rename(columns={"B_Nose_speed": "B_Snout_speed"})
+    assert deepof.annotation_utils.legacy_immobility_speed_names(
+        no_align, [b.replace("Nose", "Snout") for b in bodyparts if "Spine_1" not in b], "B_").equals(no_align)

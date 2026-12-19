@@ -1193,14 +1193,10 @@ class Project:
             return table
 
         table = table.drop(columns=irrelevant_bodyparts, level="bodyparts").sort_index(axis=1)
-        # Recreate a clean MultiIndex to avoid potential gaps
-        table.columns = pd.MultiIndex.from_product(
-            [
-                os_sorted(table.columns.get_level_values('bodyparts').unique()),
-                os_sorted(table.columns.get_level_values('coords').unique()),
-            ],
-            names=table.columns.names
-        )
+        # Clean MultiIndex without the levels of the dropped body parts; every label stays with its data. (Until 0.9.1
+        # the labels were rebuilt in natural order (os_sorted) over the data in sort_index's lexicographic order, which
+        # swapped body parts whose names sort differently, e.g. "Tail_2" / "Tail_10", mixed case, ids "mouse2" / "mouse10")
+        table.columns = table.columns.remove_unused_levels()
         return table
 
     def _apply_optional_transforms(self, table_dict: Dict, lik_dict: Dict, pbar: tqdm) -> Tuple[Dict, int]:
@@ -2244,23 +2240,16 @@ class Coordinates:
                 columns = [col for col in tab.columns if col[1] == coord]
                 tab.loc[:, columns] = tab[columns].to_numpy() - reference[[coord]].to_numpy()
         elif isinstance(center, str):
+            # Every animal on its own body part, with the same plain subtraction as center_group: a missing reference
+            # body part gives NaN (tab.update kept the uncentred values in these frames), all body parts of the animal
+            # are shifted (slice("x") skipped those sorting after "x") and only its own ("<id>_..."; a bare prefix test
+            # also shifted animals whose id starts with this one, e.g. "mouse1" -> "mouse10_Nose")
             for aid in animal_ids:
-                center_bp_name = f"{aid}{'_' if aid else ''}{center}"
-                
-                # Filter columns for the current animal
-                animal_cols = [col for col in tab.columns if col[0].startswith(aid)]
-                animal_tab_view = tab.loc[:, animal_cols]
-
-                # Center on x / rho
-                tab.update(
-                    animal_tab_view.loc[:, (slice("x"), [coord_1])]
-                    .subtract(tab[center_bp_name, coord_1], axis=0)
-                )
-                # Center on y / phi
-                tab.update(
-                    animal_tab_view.loc[:, (slice("x"), [coord_2])]
-                    .subtract(tab[center_bp_name, coord_2], axis=0)
-                )
+                prefix = f"{aid}_" if aid else ""
+                for coord in coords:
+                    reference = tab[(f"{prefix}{center}", coord)].to_numpy(copy=True)[:, None]
+                    columns = [col for col in tab.columns if col[1] == coord and col[0].startswith(prefix)]
+                    tab.loc[:, columns] = tab[columns].to_numpy() - reference
         return tab
         
     def _rescale_to_video(self, tab: pd.DataFrame, scale: np.array, coords: Tuple[str, str]) -> pd.DataFrame:
@@ -4256,6 +4245,7 @@ class Coordinates:
                     key=key, 
                     immobility_estimator=immobility_estimator,
                     center=center,
+                    align=align,
                     params=params,
                     run_numba=self._run_numba,
                     custom_behaviors = custom_behaviors,

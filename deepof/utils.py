@@ -4222,9 +4222,10 @@ def rolling_speed(
     """
     original_shape = dframe.shape
     if type(dframe.columns) == pd.MultiIndex:
-        #"levels" seems to be bugged and still finds columns that are not included in the datframe anymore
-        body_parts = [column[0] for column in dframe.columns]
-        body_parts = np.array(body_parts)[np.unique(body_parts, return_index=True)[1]]
+        # In column order: the speeds are computed column by column. ("levels" keeps names of dropped columns, and
+        # np.unique sorted them alphabetically, which mislabelled the speeds of tables in another order, e.g. after
+        # get_coords(align=...), which puts the align body part first, until 0.9.1)
+        body_parts = list(dict.fromkeys(column[0] for column in dframe.columns))
     else:
         body_parts = dframe.columns
 

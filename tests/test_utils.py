@@ -1662,3 +1662,14 @@ def test_filter_short_bouts():
     labels = np.array([0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2])  # runs: 2, 4, 6 -> mean = 4.0
     kept_int = deepof.utils.filter_short_bouts(labels, np.ones(len(labels)), np.ones(len(labels), dtype=bool), min_bout_duration=None)
     assert not kept_int[:2].any() and kept_int[2:].all()
+
+
+def test_rolling_speed_column_order():
+    """Speeds are labelled in the column order of the table, not alphabetically (get_coords(align=...) puts the align
+    body part first; up to 0.9.0 every speed up to it carried the name of the next body part)."""
+    order = ["Spine_1", "Center", "Nose"]
+    table = pd.DataFrame(0.0, index=range(20), columns=pd.MultiIndex.from_product([order, ["x", "y"]]))
+    table[("Spine_1", "x")] = np.arange(20.0)  # only Spine_1 moves
+    speed = deepof.utils.rolling_speed(table, frame_rate=1)
+    assert list(speed.columns) == order
+    assert speed["Spine_1"].iloc[5:].gt(0).all() and speed[["Center", "Nose"]].fillna(0).eq(0).all().all()

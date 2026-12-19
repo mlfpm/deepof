@@ -314,6 +314,35 @@ def compute_sniff_arena(ctx: BehaviorContext, animal_id: animal_ids) -> np.ndarr
     ).to_numpy()
 
 
+def legacy_immobility_speed_names(X: pd.DataFrame, bodyparts: list, prefix: str = "", center: str = "Center",
+                                  align: str = "Spine_1") -> pd.DataFrame:
+    """X with its speed columns ("<prefix><part>_speed") under the names the pretrained immobility classifier was
+    trained with. Up to deepof 0.9.0, rolling_speed labelled the speeds in alphabetical body part order, but
+    deepof.post_hoc.align_deepof_kinematics_with_unsupervised_labels computes them on the aligned table, which has the
+    align body part first: up to the align body part, every speed carried the name of the next body part (e.g.
+    "Center_speed" was the speed of Spine_1). The classifier learned these names, so it keeps getting them.
+
+    Args:
+        X (pd.DataFrame): kinematics of one animal (full_features of supervised_tagging).
+        bodyparts (list): body parts of the animal's coordinate table (with id prefix), in any order.
+        prefix (str): "<id>_" of the animal, "" for a single animal without id.
+        center, align (str): body parts the kinematics were centered and aligned on; the same fallbacks as
+            align_deepof_kinematics_with_unsupervised_labels ("Center" / "Spine_1", then "Center" / "Nose").
+
+    Returns:
+        pd.DataFrame: X with renamed speed columns (unchanged if the align body part is not in the table).
+    """
+    parts = sorted(bp[len(prefix):] for bp in set(bodyparts) if bp.startswith(prefix) and f"{bp}_speed" in X.columns)
+    valid = lambda bp: not isinstance(bp, str) or bp == "arena" or bp in parts
+    used = next((a for c, a in ((center, align), ("Center", "Spine_1"), ("Center", "Nose")) if valid(c) and valid(a)),
+                None)
+    if not isinstance(used, str) or used not in parts:
+        return X
+    aligned_order = [used] + [part for part in parts if part != used]
+    return X.rename(columns={f"{prefix}{true}_speed": f"{prefix}{label}_speed"
+                             for true, label in zip(aligned_order, parts)})
+
+
 def compute_immobility(ctx: BehaviorContext, animal_id: animal_ids) -> np.ndarray:
     aid = animal_id  # type: ignore[assignment]
     est = ctx.extra["immobility_estimator"]
@@ -323,6 +352,10 @@ def compute_immobility(ctx: BehaviorContext, animal_id: animal_ids) -> np.ndarra
         X = get_dt(ctx.full_features[aid], ctx.key)
     else:
         X = get_dt(ctx.full_features, ctx.key)
+    # the speed names of the classifier's training (see legacy_immobility_speed_names)
+    center, align = ctx.extra.get("kinematics_center_align", ("Center", "Spine_1"))
+    bodyparts = [c[0] for c in ctx.raw_coords.columns if isinstance(c, tuple)]
+    X = legacy_immobility_speed_names(X, bodyparts, ctx.prefix(aid), center, align)
 
     y_imm, _ = immobility(
         X_huddle=X,
@@ -1382,6 +1415,7 @@ def supervised_tagging(
     key: str,
     immobility_estimator: str = None,
     center: str = "Center",
+    align: str = "Spine_1",
     params: dict = {},
     run_numba: bool = False,
     custom_behaviors: list[DeepOF_behavior] = None,
@@ -1402,6 +1436,7 @@ def supervised_tagging(
         key (str): key to the experiment to tag and current set of objects (videos, tables, distances etc.)
         immobility_estimator (str): classifier to determine if a mouse is immobile or not.
         center (str): Body part to center coordinates on. "Center" by default.
+        align (str): Body part full_features were aligned on ("Spine_1" by default), for the immobility classifier.
         params (dict): dictionary to overwrite the default values of the parameters of the functions that the rule-based pose estimation utilizes. See documentation for details.
         run_numba (bool): Determines if numba versions of functions should be used (run faster but require initial compilation time on first run)
         custom_behaviors (list[DeepOF_behavior]): a list of custom DeepOF_behavior objects. Added at the beginning of supervised behaviors if provided
@@ -1619,6 +1654,7 @@ def supervised_tagging(
             
     behavior_ctx.extra["main_body"] = main_body
     behavior_ctx.extra["immobility_estimator"]=immobility_estimator
+    behavior_ctx.extra["kinematics_center_align"] = (center, align)  # of full_features, see compute_immobility
     behavior_ctx.extra["mouse_lens"] = mouse_lens
     behavior_ctx.extra.update(custom_behavior_context)
         

@@ -1327,3 +1327,47 @@ def test_deep_unsupervised_embedding_forwards_save_weights(tmp_path, monkeypatch
     prun.deep_unsupervised_embedding(({}, {}), np.eye(2))
     assert recorded == [False, False, True]
 
+
+def test_center_coordinates_per_animal():
+    """Every animal on its own body part: missing reference -> NaN (not the uncentred positions), all body parts (also
+    those sorting after "x") and only the animal's own ("M1" does not shift "M10_..."); get_coords(align=...,
+    speed=1) labels every speed with its own body part."""
+    prun = create_project("test_single_topview")
+    cols = pd.MultiIndex.from_product([["M10_Center", "M10_Nose", "M1_Center", "M1_Nose"], ["x", "y"]])
+    tab = pd.DataFrame([[10, 10, 12, 13, 1, 1, 3, 4], [10, 10, 12, 13, np.nan, np.nan, 3, 4]], columns=cols, dtype=float)
+    out = prun._center_coordinates(tab.copy(), "Center", None, ("x", "y"), ["M10", "M1"])
+    assert out.loc[0, "M10_Nose"].tolist() == [2, 3] and out.loc[0, "M1_Nose"].tolist() == [2, 3]
+    assert out.loc[1, "M10_Nose"].tolist() == [2, 3] and out.loc[1, ["M1_Center", "M1_Nose"]].isna().all()
+    single = pd.DataFrame([[1.0, 1.0, 3.0, 4.0]], columns=pd.MultiIndex.from_product([["Center", "zeta"], ["x", "y"]]))
+    assert prun._center_coordinates(single, "Center", None, ("x", "y"), [""]).loc[0, "zeta"].tolist() == [2, 3]
+
+    get_dt = deepof.data_loading.get_dt
+    key = sorted(prun._tables.keys())[0]
+    pos = get_dt(prun.get_coords(center="Center", align="Spine_1"), key)
+    speed = get_dt(prun.get_coords(center="Center", align="Spine_1", speed=1), key)
+    assert pos.columns[0][0] == "Spine_1" and list(speed.columns) == list(dict.fromkeys(c[0] for c in pos.columns))
+    for part in ("Spine_1", "Center", "Nose", "Tail_base"):
+        xy = pos[part][["x", "y"]].to_numpy()
+        step = np.linalg.norm(xy - np.vstack([np.full((2, 2), np.nan), xy[:-2]]), axis=1) / 2
+        expected = pd.Series(step).rolling(3).mean().round(3).to_numpy() * prun._frame_rate
+        assert np.allclose(speed[part].to_numpy(), expected, equal_nan=True, atol=1e-2), part
+
+
+def test_filter_irrelevant_bodyparts_keeps_labels():
+    """Dropping body parts outside the graph keeps every label with its data, also for names whose lexicographic and
+    natural order differ ("Tail_2" / "Tail_10", mixed case, ids "mouse2" / "mouse10"; until 0.9.1 the labels were
+    rebuilt in natural order over the lexicographically sorted data)."""
+    import networkx as nx
+    from types import SimpleNamespace
+
+    for parts, ids in ((["Tail_1", "Tail_2", "Tail_10"], [""]), (["nose", "Tail_base", "center"], [""]),
+                       ([f"mouse{i}_{p}" for i in (1, 2, 10) for p in ("Nose", "Tail")], [""])):
+        names = parts + ["dropped_part"]
+        columns = pd.MultiIndex.from_product([names, ["x", "y"]], names=["bodyparts", "coords"])
+        table = pd.DataFrame([[100.0 * i + j for i in range(len(names)) for j in range(2)]], columns=columns)
+        stub = SimpleNamespace(animal_ids=ids, exclude_bodyparts=[],
+                               connectivity={a: nx.Graph(list(zip(parts, parts[1:]))) for a in ids})
+        out = deepof.data.Project._filter_irrelevant_bodyparts(stub, table)
+        assert sorted({c[0] for c in out.columns}) == sorted(parts)
+        assert all(out[c].iloc[0] == 100 * names.index(c[0]) + (c[1] == "y") for c in out.columns), parts
+        assert set(out.columns.levels[0]) == set(parts)  # no unused levels of the dropped body part
