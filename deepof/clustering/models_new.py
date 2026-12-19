@@ -1224,7 +1224,9 @@ class TFMDecoderPT(nn.Module):
         pe = sinusoidal_positional_encoding(self.W, self.model_dim)
         self.register_buffer("pos_encoding", pe, persistent=False)
         
-        # Causal self-attention layers (NO cross-attention)
+        # Causal self-attention layers (NO cross-attention). The heads have to divide the model dimension (4 * latent_dim):
+        # the largest divisor up to num_heads (an odd latent_dim with 8 heads failed until 0.9.1; even ones are unchanged)
+        num_heads = max(h for h in range(1, int(num_heads) + 1) if self.model_dim % h == 0)
         self.layers = nn.ModuleList([
             CausalSelfAttentionLayer(
                 d_model=self.model_dim,

@@ -967,6 +967,12 @@ def _load_continue_checkpoint(
             arch.append(("n_components", common_cfg, int(spec["n_components"])))
         if model_name == "contrastive":
             arch.append(("contrastive_window", contrastive_cfg, int(spec.get("window_len", 12))))
+            # Social / slow pathways and the imputation mask handling are part of the architecture as well: the new
+            # rebuild_spec is written from the configs (until 0.9.1 a config that differed from the checkpoint gave a
+            # rebuild_spec that did not match the trained weights). Defaults as in load_model_from_ckpt.
+            arch += [(name, contrastive_cfg, cast(spec.get(name, default))) for name, cast, default in (
+                ("social_dim", int, 32), ("slow_dim", int, 0), ("slow_stride", int, 8),
+                ("use_imputation_mask_input", bool, True), ("zero_mask_imputed", bool, False))]
         changed = []
         for name, cfg, value in arch:
             current = getattr(cfg, name)
@@ -3669,6 +3675,9 @@ def _augment_linear_interpolate_segments(
 
     # Sample L per sample (even for non-applied; we mask later)
     L = torch.randint(min_len, max_len + 1, (B,), device=device)  # (B,)
+    # Both endpoints must lie inside the window: L <= T - 2 (short windows, e.g. at low frame rates, raised an
+    # IndexError until 0.9.1)
+    L = L.clamp(max=T - 2)
 
     # Need endpoints at (t0-1) and (t0+L) within [0, T-1]
     # -> t0 in [1, T-L-1]  (inclusive) => randint(1, T-L) (exclusive high)

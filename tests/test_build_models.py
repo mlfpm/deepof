@@ -1406,10 +1406,15 @@ def test_continue_training(model_name, monkeypatch):
                                            utils.VaDECfg(), utils.ContrastiveCfg(), torch.device("cpu"))
     common_cfg, _, _, contrastive_cfg, _, _, state = training._load_continue_checkpoint(
         "distill", utils.CommonFitCfg(pretrained=last_path, latent_dim=8), utils.TurtleTeacherCfg(), utils.VaDECfg(),
-        utils.ContrastiveCfg(), torch.device("cpu"),
+        utils.ContrastiveCfg(slow_dim=16, social_dim=8, use_imputation_mask_input=False), torch.device("cpu"),
     )
     assert state is None and common_cfg.latent_dim == 4 and common_cfg.model_name == model_name
     assert model_name == "vqvae" or contrastive_cfg.contrastive_window == 12
+    # also the social / slow pathways and the mask input (the new rebuild_spec is written from the configs)
+    spec = torch.load(last_path, map_location="cpu", weights_only=False)["rebuild_spec"]
+    assert model_name == "vqvae" or (contrastive_cfg.slow_dim, contrastive_cfg.social_dim,
+                                     contrastive_cfg.use_imputation_mask_input) == (
+        spec["slow_dim"], spec["social_dim"], spec["use_imputation_mask_input"])
 
 
 @settings(deadline=None)
@@ -3039,3 +3044,21 @@ def test_best_checkpoint_view_projection_matches_weights(tmp_path):
         assert torch.equal(m.view_projection["bottleneck"][key], value.float())
     for key, value in m.state_dict().items():
         assert torch.equal(value.cpu(), ckpt["state_dict"][key].cpu()), key
+
+
+def test_short_windows_and_odd_latent_dim():
+    """The interpolation augmentation works on windows of up to max_len + 1 frames (low frame rates), and the
+    transformer decoder takes an odd latent_dim (fewer heads; IndexError / assertion error until 0.9.1)."""
+    training = deepof.clustering.training
+    for T in (3, 5, 9):
+        x = torch.randn(32, T, 4, 3)
+        out = training._augment_linear_interpolate_segments(x, None, min_len=3, max_len=8, p=1.0)
+        assert out.shape == x.shape and torch.equal(out[:, 0], x[:, 0]) and torch.equal(out[:, -1], x[:, -1])
+    x = torch.randn(32, 12, 4, 3)
+    torch.manual_seed(0)
+    long_window = training._augment_linear_interpolate_segments(x, None, min_len=3, max_len=8, p=1.0)
+    assert not torch.equal(long_window, x)
+
+    decoder = deepof.clustering.models_new.TFMDecoderPT((12, 10), latent_dim=5, num_heads=8)
+    assert decoder.layers[0].num_heads == 5  # largest divisor of 4 * 5 up to 8
+    assert deepof.clustering.models_new.TFMDecoderPT((12, 10), latent_dim=8, num_heads=8).layers[0].num_heads == 8

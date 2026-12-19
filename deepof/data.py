@@ -410,14 +410,16 @@ def _save_arena_data(
     video_resolution: dict = None,
 ) -> None:
     """Persist ROI dictionaries, arena parameters, and scales to a pickle file."""
+    if arena_params is None or scales is None:
+        raise ValueError("Saving arena data needs arena_params and scales.")
     arena_path = Path(arena_path)
     arena_path.parent.mkdir(parents=True, exist_ok=True)
 
     # All three must share identical first-level keys
     k1, k2 = set(arena_params.keys()), set(scales.keys())
-    # non-empty roi keys
+    # non-empty roi keys (none without ROIs; roi_dicts=None failed until 0.9.1)
     k_rois = (
-        k2
+        set()
         if roi_dicts is None
         else {key for key in roi_dicts.keys() if 1 in roi_dicts[key] and len(roi_dicts[key][1]) > 0}
     )
@@ -914,7 +916,7 @@ class Project:
             roi_dicts = data["roi_dicts"]
             arena_params = data["arena_params"]
             scales = data["scales"]
-            video_resolution = data["video_resolution"]
+            video_resolution = data.get("video_resolution")
         elif isinstance(data, (tuple, list)) and len(data) == 4:
             roi_dicts, arena_params, scales, video_resolution = data
         else:  # pragma: no cover
@@ -924,32 +926,40 @@ class Project:
             )
         
         expected_keys=set(arena_params.keys())
-        assert (expected_keys == set(scales.keys())) and set(roi_dicts.keys()) <= expected_keys, "Arena objects have deviatin keys, could not load arena info." 
-        if expected_keys == set(self.tables.keys()):
-            # everything matches, no further processing required
-            pass
-        elif not expected_keys.isdisjoint(set(self.tables.keys())):
+        if expected_keys != set(scales.keys()) or (roi_dicts is not None and not set(roi_dicts.keys()) <= expected_keys):
+            raise ValueError("Arena objects have deviating keys, could not load arena info.")
+        if expected_keys.isdisjoint(set(self.tables.keys())):
+            raise KeyError("None of the keys in the current project and the loaded arenas match!")
+
+        # If arena-only: skip ROI checks and do not return ROI dicts
+        if not load_also_rois:
+            roi_dicts = None
+        elif not roi_dicts:  # a file without ROIs (an IndexError / TypeError until 0.9.1)
+            warnings.warn("\033[38;5;208m\nWarning! The arena file contains no ROIs, only the arenas are loaded.\n\033[0m")
+            roi_dicts = None
+        else:
+            roi_dicts = self._check_loaded_roi_count(roi_dicts)
+
+        # Videos missing in the file get empty arenas / ROIs (after the ROI count check, which until 0.9.1 could look at
+        # such an empty ROI object instead of the loaded ROIs)
+        if expected_keys != set(self.tables.keys()):
             warning_message = (
                 "\033[38;5;208m\n"
                 f"Warning! Keys of loaded arenas and current project do not fully match. Only matching share of keys will be loaded!.\n"
                 "\033[0m"
             )
             warnings.warn(warning_message)
-            
-            empty_roi_object={k+1 : [] for k in range(self.number_of_rois)}
-
-            roi_dicts = {k: roi_dicts.get(k, empty_roi_object) for k in self.tables} if roi_dicts is not None else None
-            arena_params = {k: arena_params.get(k, []) for k in self.tables} if arena_params is not None else None
-            scales = {k: scales.get(k, None) for k in self.tables} if scales is not None else None
+            roi_dicts = ({k: roi_dicts.get(k, {r + 1: [] for r in range(self.number_of_rois)}) for k in self.tables}
+                         if roi_dicts is not None else None)
+            arena_params = {k: arena_params.get(k, []) for k in self.tables}
+            scales = {k: scales.get(k, None) for k in self.tables}
             video_resolution = {k: video_resolution.get(k, None) for k in self.tables} if video_resolution is not None else None
-        else: 
-            raise KeyError("None opf the keys in the current project and the loaded arenas match!")
 
-        # If arena-only: skip ROI checks and do not return ROI dicts
-        if not load_also_rois:
-            return None, arena_params, scales, video_resolution
+        return roi_dicts, arena_params, scales, video_resolution
 
-        # 3) ROI count check (based on first video key)
+    def _check_loaded_roi_count(self, roi_dicts: dict) -> dict:
+        """Warns if the ROIs of a loaded arena file are not self.number_of_rois and cuts surplus ones."""
+        # ROI count check (based on first video key)
         available_rois = list(roi_dicts[list(roi_dicts.keys())[0]].keys())
         n_available = len(available_rois)
         n_expected = int(getattr(self, "number_of_rois"))
@@ -971,8 +981,7 @@ class Project:
                 vkey: {rkey: arr for rkey, arr in roi_dicts[vkey].items() if rkey in keep}
                 for vkey in roi_dicts
             }
-
-        return roi_dicts, arena_params, scales, video_resolution
+        return roi_dicts
 
     def adjust_scale(
         self,
@@ -990,11 +999,12 @@ class Project:
         arena_px = deepof.arena_utils._scale_arenas_to_pixel(arena_params, scales)
         rois_px = (deepof.arena_utils._scale_rois_to_pixel(roi_dicts, scales) if roi_dicts is not None else None)
 
-        # update scale dims 
-        old_dims = list(scales.values())[-1]
+        # update scale dims (videos without a loaded arena have no scale: None, which failed until 0.9.1)
+        old_dims = [sc for sc in scales.values() if sc is not None][-1]
         print(f"\033[33mInfo! Scale changed! Update arena dimension from {old_dims[-1]} mm to {new_arena_dims} mm!\033[0m")
         for sc in scales.values():
-            sc[-1] = new_arena_dims
+            if sc is not None:
+                sc[-1] = new_arena_dims
 
         # scale back to mm with new scale
         arena_params = deepof.arena_utils._scale_arenas_to_mm(arena_px, scales)
@@ -3771,7 +3781,9 @@ class Coordinates:
                     inner_link_bool_mask.append(
                         len(set([node.split("_")[0] for node in e])) == 1
                     )
-            edge_sorting_indices = (np.array(edge_sorting_indices) + len(node_sorting_indices) + len(angle_sorting_indices)
+            # Positions among the edge columns (preprocess=False slices them first), then in the whole table
+            edge_sorting_local = np.array(edge_sorting_indices, dtype=int)
+            edge_sorting_indices = (edge_sorting_local + len(node_sorting_indices) + len(angle_sorting_indices)
                                     + len(all_kinematics_indices))  # all kinematics columns lie before the distances
 
             pbar.update()
@@ -3899,7 +3911,7 @@ class Coordinates:
                         deepof.utils.edges_to_weighted_adj(
                             adj_matrix,
                             tab[:, feature_names.isin(edge_feature_names)][
-                                :, edge_sorting_indices
+                                :, edge_sorting_local  # (whole-table positions until 0.9.1: IndexError)
                             ],
                         ),
                     )

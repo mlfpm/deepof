@@ -175,9 +175,12 @@ class DeepOF_behavior:
 
         if isinstance(res, Mapping):
             out: dict[str, np.ndarray] = {}
-            for subkey, arr in res.items():
+            for subkey, arr in res.items():  # same postprocessing as for single outputs (postprocess None failed)
                 y = np.asarray(arr)
-                y = self.postprocess(y, ctx, animal_ids)
+                if self.postprocess is not None:
+                    y = self.postprocess(y, ctx, animal_ids)
+                else:
+                    y = postprocess_median_filtering(y, ctx, self.output_type)
                 out[subkey] = y
             return out
         else:
@@ -1005,12 +1008,16 @@ def digging(
     if left_dist:
         left_max_dist = 0.9*np.nanmedian(dist_dframe[left_dist])
         left_dist = dist_dframe[left_dist] < left_max_dist
+    else:  # no ear-nose distance (e.g. ears excluded): no constraint (a TypeError until 0.9.1)
+        left_dist = pd.Series(True, index=dist_dframe.index)
 
     # Right ear logic
     right_dist = check_distance(mouse_identity, 'Right_ear')
     if right_dist:
         right_max_dist = 0.9*np.nanmedian(dist_dframe[right_dist])
         right_dist = dist_dframe[right_dist] < right_max_dist
+    else:  # no ear-nose distance (e.g. ears excluded): no constraint (a TypeError until 0.9.1)
+        right_dist = pd.Series(True, index=dist_dframe.index)
 
     # Frames are Stationary active when immobile and active, stationary passive when immobile and not active + smoothing
     stationary_lookaround = immobile & nose_activity & right_dist & left_dist & ~close_range
@@ -1114,12 +1121,16 @@ def stationary_lookaround(
     if left_dist:
         left_min_dist = 0.9*np.nanmedian(dist_dframe[left_dist])
         left_dist = dist_dframe[left_dist] > left_min_dist
+    else:  # no ear-nose distance (e.g. ears excluded): no constraint (a TypeError until 0.9.1)
+        left_dist = pd.Series(True, index=dist_dframe.index)
 
     # Right ear logic
     right_dist = check_distance(mouse_identity, 'Right_ear')
     if right_dist:
         right_min_dist = 0.9*np.nanmedian(dist_dframe[right_dist])
         right_dist = dist_dframe[right_dist] > right_min_dist
+    else:  # no ear-nose distance (e.g. ears excluded): no constraint (a TypeError until 0.9.1)
+        right_dist = pd.Series(True, index=dist_dframe.index)
 
     # Frames are Stationary active when immobile and active, stationary passive when immobile and not active + smoothing
     stationary_lookaround = immobile & nose_activity & body_inactivity & right_dist & left_dist & ~close_range
@@ -1624,10 +1635,8 @@ def supervised_tagging(
         #calculate mouse lengths
         backbone=[aid+"Nose",aid+"Spine_1",aid+"Center", aid+"Spine_2", aid+"Tail_base"]
 
-        #remove missing bodyparts from backbone
-        for bp in backbone:
-            if not bp in raw_coords.keys():
-                backbone.remove(bp)
+        #remove missing bodyparts from backbone (removing while iterating skipped the part after each missing one)
+        backbone = [bp for bp in backbone if bp in raw_coords.keys()]
 
         #calculate overall length of bodypart chain i.e. mouse length
         subset_cols = [col for col in raw_coords.columns if col[0] in backbone]

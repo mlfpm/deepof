@@ -22,7 +22,7 @@ import deepof.data
 import deepof.post_hoc
 from deepof.data import TableDict
 from tests.test_objects.test_objects import (
-    ANIMAL_IDS, TEST_CONDITIONS, create_project, random_embeddings, random_soft_counts
+    ANIMAL_IDS, TEST_CONDITIONS, create_project, patched, random_embeddings, random_soft_counts
 )
 
 
@@ -710,6 +710,26 @@ def test_consensus_partition_and_readout():
         assert np.allclose(arr.sum(axis=1), 1.0)
         assert sc["B"]._consensus_votes[k].shape == (n_rows,)
 
+    # A seed whose readout can not be fitted is left out with a warning; without any fitted seed: a clear error
+    # (until 0.9.1 every frame became invalid: "No valid frames")
+    orig_fit = deepof.post_hoc._fit_msmpcca_models
+
+    def fit_failing(failing):
+        def fit(**kwargs):
+            models = orig_fit(**kwargs)
+            return {g: [None] for g in models} if kwargs["random_state"] in failing else models
+        return fit
+
+    readout = dict(coordinates=prun, embeddings=emb_by_animal, window_size=6, softcounts_extraction_method="consensus",
+                   states_per_gate="auto", n_consensus_seeds=3, n_micro=12, lagtime=2, consensus_animals="B")
+    with patched((deepof.post_hoc, "_fit_msmpcca_models", fit_failing({1}))):
+        with pytest.warns(UserWarning, match=r"seeds \[1\] could not be fitted"):
+            part = model_utils_new.soft_counts_from_embeddings(**readout)
+    assert part["B"]._consensus_info["seeds"] == [0, 2]
+    with patched((deepof.post_hoc, "_fit_msmpcca_models", fit_failing({0, 1, 2}))):
+        with pytest.raises(ValueError, match="could not fit any seed"):
+            model_utils_new.soft_counts_from_embeddings(**readout)
+
     # cluster_number_selection defaults to modularity and respects _view_space (center-only)
     df = deepof.post_hoc.cluster_number_selection(emb_by_animal["B"], k_range=[2, 3, 4], n_micro=12, n_repeats=2)
     assert df.attrs["method"] == "modularity"
@@ -770,3 +790,19 @@ def test_post_hoc_determinism():
     np.testing.assert_allclose(perf1["test_roc_auc_ovo_weighted"], perf2["test_roc_auc_ovo_weighted"])
     pd.testing.assert_frame_equal(data1, data2)
     np.testing.assert_allclose(np.asarray(shap1), np.asarray(shap2))
+
+
+def test_modularity_max_q_and_recluster_guards():
+    """No modularity maximum K >= 2 for a single microstate (K = 0 until 0.9.1); recluster works without experimental
+    conditions (TypeError until 0.9.1); get_contrastive_soft_counts refuses an unknown states criterion before
+    fitting (until 0.9.1 the error was created but not raised)."""
+    assert deepof.post_hoc._modularity_max_q(np.array([np.nan, 0.0])) is None
+    assert deepof.post_hoc._modularity_max_q(np.array([np.nan, 0.0, 0.3, 0.1])) == 2
+
+    prun = create_project(animal_ids=[""], exp_conditions=None)
+    embedding = {k: np.random.default_rng(0).normal(size=(100, 4)) for k in prun._tables.keys()}
+    soft_counts = deepof.post_hoc.recluster(prun, embedding, states=2, save=False)
+    soft_counts = soft_counts[0] if isinstance(soft_counts, tuple) else soft_counts  # (soft counts, model selection)
+    assert set(soft_counts.keys()) == set(prun._tables.keys())
+    with pytest.raises(NotImplementedError, match="invalid states"):
+        deepof.post_hoc.get_contrastive_soft_counts(prun, embedding, states="xyz")

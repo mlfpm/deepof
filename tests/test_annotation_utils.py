@@ -465,3 +465,28 @@ def test_legacy_immobility_speed_names():
     no_align = X.drop(columns=["B_Spine_1_speed"]).rename(columns={"B_Nose_speed": "B_Snout_speed"})
     assert deepof.annotation_utils.legacy_immobility_speed_names(
         no_align, [b.replace("Nose", "Snout") for b in bodyparts if "Spine_1" not in b], "B_").equals(no_align)
+
+
+def test_behavior_mapping_default_postprocess_and_missing_ear_distances():
+    """Behaviors returning several outputs (Mapping) get the default postprocessing without a postprocess function,
+    and stationary_lookaround works without ear-nose distances (both failed until 0.9.1)."""
+    from types import SimpleNamespace
+    from deepof.annotation_utils import Behavior_output, Behavior_scope, DeepOF_behavior
+
+    y = np.array([0, 1, 0, 1, 1, 1, 0, 0, 1, 0], dtype=float)
+    behavior = DeepOF_behavior(name="pair_out", scope=Behavior_scope.INDIVIDUAL, output_type=Behavior_output.BINARY,
+                               compute=lambda ctx, aid: {"a": y, "b": 1 - y})
+    ctx = SimpleNamespace(params={"median_filter_width": 3})
+    out = behavior.annotate_behavior(ctx, "")
+    assert set(out) == {"a", "b"}
+    assert np.array_equal(out["a"], deepof.annotation_utils.postprocess_median_filtering(y, ctx, Behavior_output.BINARY))
+
+    n = 60
+    rng = np.random.default_rng(0)
+    parts = ["Center", "Tail_base", "Nose", "Left_bhip", "Right_bhip"]
+    speeds = pd.DataFrame(np.abs(rng.normal(0, 0.5, (n, len(parts)))), columns=parts)
+    likelihoods = pd.DataFrame(np.ones((n, len(parts))), columns=parts)
+    dists = pd.DataFrame(rng.uniform(5, 10, (n, 1)), columns=pd.MultiIndex.from_tuples([("Center", "Tail_base")]))
+    look = deepof.annotation_utils.stationary_lookaround(speeds, dists, likelihoods, "", np.zeros(n, dtype=bool),
+                                                         tol_speed=1.0, tol_likelihood=0.5, min_length=3)
+    assert len(look) == n

@@ -1371,3 +1371,69 @@ def test_filter_irrelevant_bodyparts_keeps_labels():
         assert sorted({c[0] for c in out.columns}) == sorted(parts)
         assert all(out[c].iloc[0] == 100 * names.index(c[0]) + (c[1] == "y") for c in out.columns), parts
         assert set(out.columns.levels[0]) == set(parts)  # no unused levels of the dropped body part
+
+
+def test_data_manager_single_row_and_polar(tmp_path):
+    """DataManager.load: a single-row range [a, a] with the time index, and polar columns ("rho", "phi") come back as a
+    MultiIndex like Cartesian ones (until 0.9.1: assertion error, flat index of tuples)."""
+    from deepof.data_manager import DataManager
+
+    dm = DataManager(str(tmp_path / "db.duckdb"))
+    cart = pd.DataFrame(np.arange(10.0).reshape(5, 2), columns=pd.MultiIndex.from_tuples([("B_Nose", "x"), ("B_Nose", "y")]),
+                        index=[f"00:00:00.{i * 4:02d}0000000" for i in range(5)])
+    polar = cart.copy()
+    polar.columns = pd.MultiIndex.from_tuples([("B_Nose", "rho"), ("B_Nose", "phi")])
+    dm.save("cart", cart)
+    dm.save("polar", polar)
+    row = dm.load("cart", load_index=True, load_range=[2, 2])
+    assert row.shape == (1, 2) and row.iloc[0].tolist() == [4.0, 5.0]
+    assert row.index[0] == dm.load("cart", load_index=True).index[2]
+    loaded = dm.load("polar")
+    assert isinstance(loaded.columns, pd.MultiIndex) and list(loaded.columns) == list(polar.columns)
+
+
+def test_arena_data_without_rois_and_missing_scales(tmp_path):
+    """Arena files without ROIs can be saved and loaded (also with load_also_rois=True), adjust_scale skips videos
+    without a scale, and the ROI count is checked on the ROIs of the file, not on the empty ROIs of videos missing
+    in it (all failed or looked at the wrong ROIs until 0.9.1)."""
+    prun = make_project(number_of_rois=1)
+    keys = sorted(prun.tables.keys())
+    arenas = {k: np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 80.0], [0.0, 80.0]]) for k in keys}
+    scales = {k: [0, 0, 400.0, 380.0] for k in keys}
+    path = tmp_path / "arena.pkl"
+    deepof.data._save_arena_data(str(path), arenas, None, scales, {k: (640, 480) for k in keys})
+    assert prun.load_arena_data(str(path))[0] is None
+    with pytest.warns(UserWarning, match="contains no ROIs"):
+        rois, loaded_arenas, loaded_scales, _ = prun.load_arena_data(str(path), load_also_rois=True)
+    assert rois is None and set(loaded_arenas) == set(keys)
+    with pytest.raises(ValueError, match="arena_params and scales"):
+        deepof.data._save_arena_data(str(path), None, None, scales)
+
+    # Only the second video in the file, with 2 ROIs: the count warning comes from the file's ROIs, both cut to 1
+    two_rois = {1: np.array([[10.0, 10.0], [30.0, 10.0], [30.0, 30.0]]), 2: np.array([[5.0, 5.0], [9.0, 5.0], [9.0, 9.0]])}
+    with open(path, "wb") as f:
+        pickle.dump({"roi_dicts": {keys[1]: two_rois}, "arena_params": {keys[1]: arenas[keys[1]]},
+                     "scales": {keys[1]: list(scales[keys[1]])}, "video_resolution": {keys[1]: (640, 480)}}, f)
+    with pytest.warns(UserWarning) as record:
+        rois, part_arenas, part_scales, _ = prun.load_arena_data(str(path), load_also_rois=True)
+    assert any("File contains 2 ROI(s)" in str(w.message) for w in record)
+    assert list(rois[keys[1]]) == [1] and rois[keys[0]] == {1: []} and part_scales[keys[0]] is None
+    new_scales, new_arenas, _ = prun.adjust_scale(part_arenas, part_scales, 760.0, rois)
+    assert new_scales[keys[0]] is None and new_scales[keys[1]][-1] == 760.0 and len(new_arenas[keys[0]]) == 0
+
+
+def test_get_graph_dataset_without_preprocessing():
+    """get_graph_dataset(preprocess=False): node features per body part and the distances as weighted adjacency
+    (IndexError until 0.9.1: the edge positions of the whole table were used on the edge columns only)."""
+    prun = create_project(animal_ids=[""])
+    out, meta, adj, tab_dict, _ = prun.get_graph_dataset(preprocess=False, include_angles=False, include_kinematics=False)
+    key = sorted(out.keys())[0]
+    nodes, weighted = deepof.utils.get_dt(out, key)
+    n_nodes = adj.shape[0]
+    assert nodes.shape == (100, n_nodes, 3) and weighted.shape == (100, n_nodes, n_nodes)
+    names = sorted(prun._connectivity[""].nodes())  # node order of the adjacency matrix
+    table = deepof.utils.get_dt(prun.get_distances(), key)
+    for edge in meta["edge_columns"]:
+        i, j = names.index(edge[0]), names.index(edge[1])
+        assert np.allclose(weighted[:, i, j], table[edge].to_numpy(), equal_nan=True)
+        assert np.allclose(weighted[:, j, i], table[edge].to_numpy(), equal_nan=True)

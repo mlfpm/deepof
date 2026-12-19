@@ -521,17 +521,22 @@ def edges_to_weighted_adj(adj: np.ndarray, edges: np.ndarray): # pragma: no cove
     """Convert an edge feature matrix to a weighted adjacency matrix.
 
     Args:
-        - adj (np.ndarray): binary adjacency matrix of the current graph.
-        - edges (np.ndarray): edge feature matrix. Last two axes should be of shape nodes x features.
+        - adj (np.ndarray): binary adjacency matrix of the current graph (nodes x nodes).
+        - edges (np.ndarray): edge features (..., edges), the edges in the order of the upper triangle of adj (row by
+          row), i.e. the sorted edges of the sorted nodes, as in get_graph_dataset.
+
+    Returns:
+        weighted (np.ndarray): (..., nodes, nodes), symmetric, the feature of each edge at both of its positions.
+        (Until 0.9.1 frames and edges were mixed up.)
 
     """
-    adj = np.repeat(np.expand_dims(adj.astype(float), axis=0), edges.shape[0], axis=0)
-    if len(edges.shape) == 3:
-        adj = np.repeat(np.expand_dims(adj, axis=1), edges.shape[1], axis=1)
-
-    adj[np.where(adj)] = np.concatenate([edges, edges[:, ::-1]], axis=-2).flatten()
-
-    return adj
+    rows, cols = np.nonzero(np.triu(np.asarray(adj), k=1))
+    if edges.shape[-1] != len(rows):
+        raise ValueError(f"{edges.shape[-1]} edge features for a graph with {len(rows)} edges.")
+    weighted = np.zeros(edges.shape[:-1] + tuple(np.shape(adj)), dtype=float)
+    weighted[..., rows, cols] = edges
+    weighted[..., cols, rows] = edges
+    return weighted
 
 
 def enumerate_all_bridges(G: nx.graph) -> list:
@@ -1963,6 +1968,19 @@ def mouse_in_roi(tab, aid, in_roi_criterion, roi_polygons, invert_roi, run_numba
     return mask
 
 
+def _animals_of_behavior(behavior: Any, animal_ids: list) -> set:
+    """Animal ids a supervised behavior column belongs to: the leading "_"-separated parts of its name that are ids
+    ("B_W_nose2nose" -> {"B", "W"}, "B_climb-arena" -> {"B"}). Whole parts only, so that ids like "mouse1" and
+    "mouse10" are told apart (until 0.9.1 prefix and substring matches mixed them up)."""
+    name = behavior[0] if isinstance(behavior, tuple) else behavior
+    found = set()
+    for part in str(name).split("_"):
+        if part not in animal_ids:
+            break
+        found.add(part)
+    return found
+
+
 def _get_mousevise_behaviors_in_roi(
     cur_supervised: pd.DataFrame,
     local_bin_info: dict,
@@ -1991,16 +2009,14 @@ def _get_behaviorwise_behaviors_in_roi(
 ):
     """Filter out all frames in which the requested animals that take part in each individual behavior are not inside of the ROI"""
 
-    def _get_col_base_name(col: Any) -> str:
-        """Safely gets the first level of a column name, handling MultiIndex."""
-        return col[0] if isinstance(col, tuple) else col
+    all_ids = [aid for aid in local_bin_info if aid != "time"]
+    single_animal = len(all_ids) <= 1
+    # Animals of each column (one animal: all columns are its own, also without id prefix)
+    col_animals = {col: (set(all_ids) if single_animal else _animals_of_behavior(col, all_ids))
+                   for col in cur_supervised.columns}
 
     # 1. Determine which columns are relevant (involve at least one target_id).
-    # This list comprehension is more direct than the original nested loop.
-    valid_cols = {
-        col for col in cur_supervised.columns 
-        if any(_get_col_base_name(col).startswith(animal_id) for animal_id in animal_ids)
-    }
+    valid_cols = {col for col, animals in col_animals.items() if animals & set(animal_ids)}
 
     # 2. Invalidate all columns that do not involve any of the target animals.
     invalid_cols = cur_supervised.columns.difference(list(valid_cols))
@@ -2014,16 +2030,8 @@ def _get_behaviorwise_behaviors_in_roi(
     for animal_id, roi_mask in local_bin_info.items():
         if animal_id == "time":
             continue
-        # if there is more than one mosue, add underscores
-        animal_id_suffix = animal_id
-        if len(local_bin_info)>2:
-            animal_id_suffix = animal_id + "_"
-            
         # Find which of the valid_cols are associated with the current animal_id
-        cols_for_this_animal = [
-            col for col in valid_cols 
-            if (animal_id_suffix) in _get_col_base_name(col)
-        ]
+        cols_for_this_animal = [col for col in valid_cols if animal_id in col_animals[col]]
         
         if cols_for_this_animal:
             # Apply the specific ROI mask for this animal to its columns.
@@ -2124,16 +2132,15 @@ def get_behavior_frames_in_roi(
     local_bin_info = copy.copy(local_bin_info)
     frames = copy.copy(local_bin_info["time"])
 
-    is_supervised_behavior = False
+    # Animals of a supervised behavior (whole id parts of its name, see _animals_of_behavior)
+    involved = set()
     if behavior is not None:
-        is_supervised_behavior = any([aid+"_" in behavior for aid in animal_ids])
-       
+        involved = _animals_of_behavior(behavior, [aid for aid in local_bin_info if aid != "time"])
+    is_supervised_behavior = bool(involved & set(animal_ids))
+
     if is_supervised_behavior:
-        for aid in local_bin_info.keys():
-            if aid == "time":
-                continue
-            if aid + "_" in behavior:
-                frames[~local_bin_info[aid]]=-1
+        for aid in involved:
+            frames[~local_bin_info[aid]]=-1
     else:
         for aid in animal_ids:
             frames[~local_bin_info[aid]]=-1

@@ -307,7 +307,7 @@ def get_contrastive_soft_counts(
         elif criterion == "bic":
             score = p * np.log(max(T_total, 1)) - 2 * logL
         else:
-            NotImplementedError("invalid states type, try \"aic\", \"bic\" or give a number of states / clusters directly") 
+            raise NotImplementedError("invalid states type, try \"aic\", \"bic\" or give a number of states / clusters directly")
         return float(score), float(logL)
 
     # ---- prepare ----
@@ -336,6 +336,8 @@ def get_contrastive_soft_counts(
             K_best = int(states)
         else:
             crit = str(states).lower()
+            if crit not in ("aic", "bic"):  # before fitting the first model
+                raise NotImplementedError("invalid states type, try \"aic\", \"bic\" or give a number of states / clusters directly")
             Ks = list(range(max(2, min_states), max(min_states, max_states) + 1))
             best_score, K_best = None, None
             for K in tqdm.tqdm(Ks, desc=f"{'Optimizing number of clusters':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="step"):
@@ -2225,8 +2227,11 @@ def _modularity_merge_path(counts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return groups, q
 
 
-def _modularity_max_q(q: np.ndarray) -> int:
-    """Return K >= 2 maximizing modularity Q(K)."""
+def _modularity_max_q(q: np.ndarray) -> Optional[int]:
+    """Return K >= 2 maximizing modularity Q(K), None if there is no such K (fewer than 2 microstates; until 0.9.1
+    this returned K = 0)."""
+    if len(q) <= 2:
+        return None
     valid = np.where(np.arange(len(q)) >= 2, q, -np.inf)
     return int(np.nanargmax(valid))
 
@@ -2634,10 +2639,13 @@ def get_contrastive_soft_counts_consensus(
             m = models[gate][0]
             if m is not None and m.get("counts") is not None:
                 _, q = _modularity_merge_path(m["counts"])
-                max_qs_by_gate[gate].append(_modularity_max_q(q))
+                max_q = _modularity_max_q(q)
+                if max_q is not None:
+                    max_qs_by_gate[gate].append(max_q)
 
     table_path = os.path.join(coordinates._project_path, coordinates._project_name, "Tables")
     soft_counts_tables = {}
+    failed_seeds = []
 
     for gate_idx, gate in enumerate(gates):
         max_qs = max_qs_by_gate[gate]
@@ -2657,12 +2665,22 @@ def get_contrastive_soft_counts_consensus(
             segments.append((key, offset, offset + length))
             offset += length
 
-        # Regroup and decode each seed at k_target
-        L = np.full((total_frames, n_seeds), -1, dtype=np.int16)
-        for r, s in enumerate(seeds):
+        # Seeds whose readout could not be fitted are left out (until 0.9.1 their columns stayed -1, which made every
+        # frame invalid in consensus_partition); without any fitted seed there is nothing to combine
+        fitted = [s for s in seeds if seed_models[s][gate][0] is not None]
+        if not fitted:
+            n_windows = sum(int(np.asarray(gate_masks[gate][0][key], dtype=bool).sum()) for key in keys)
+            raise ValueError(
+                f"The consensus readout could not fit any seed for gate {gate!r}: it needs at least "
+                f"max(50, 5 * {fit_k}) = {max(50, 5 * fit_k)} valid windows (got {n_windows}) with runs longer than "
+                f"lagtime + 1 = {int(lagtime) + 1} frames. Use more or longer videos, or a fixed N_clusters_per_gate."
+            )
+        failed_seeds = sorted(set(failed_seeds) | (set(seeds) - set(fitted)))
+
+        # Regroup and decode each fitted seed at k_target
+        L = np.full((total_frames, len(fitted)), -1, dtype=np.int16)
+        for r, s in enumerate(fitted):
             model = seed_models[s][gate][0]
-            if model is None:
-                continue
             regrouped = _regroup_macrostates(
                 model, k_target, macro_method="modularity", seed=int(s + 1000 * gate_idx),
             )
@@ -2731,10 +2749,12 @@ def get_contrastive_soft_counts_consensus(
             **info,
             "k": int(k_target),
             "max_q_per_seed": [int(q) for q in max_qs],
-            "seeds": list(seeds),
+            "seeds": list(fitted),
         }
         soft_counts_tables[gate] = td
 
+    if failed_seeds:
+        warnings.warn(f"Consensus readout: the seeds {failed_seeds} could not be fitted and were left out.")
     return soft_counts_tables
 
 
@@ -3071,8 +3091,8 @@ def recluster(
         )
 
     # remove experiment conditions for which potentially no soft_counts were generated
-    exp_conds=coordinates.get_exp_conditions
-    exp_conds=exp_conds = {key: coordinates.get_exp_conditions[key] for key in embeddings.keys() if key in coordinates.get_exp_conditions}
+    all_conds = coordinates.get_exp_conditions or {}  # projects without conditions: None (TypeError until 0.9.1)
+    exp_conds = {key: all_conds[key] for key in embeddings.keys() if key in all_conds}
     if len(exp_conds)==0:
         exp_conds=None
 

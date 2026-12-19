@@ -1085,7 +1085,7 @@ def embedding_per_video(
     decode_method: str = "viterbi_macro",
     decode_sticky: float = 0.15,
     decode_emit_tau: float = 0.25,
-    cluster_mode: bool = False,
+    cluster_mode: Optional[bool] = None,
     split_factor: float = 3.0,
     embedding_path: Optional[str] = None,
     table_suffix: str = "",
@@ -1123,6 +1123,9 @@ def embedding_per_video(
         samples_max (int): Maximum number of frames embedded per video; longer videos are cut at this number of frames. None (default) embeds all frames.
         embedding_path (str): Very large projects: folder for the embedding tables of the model (one DuckDB file per video, <embedding_path>/<video>/database.duckdb), e.g. in the model's folder, so that the embeddings of several models can coexist and deleting the folder frees the space. None (default): the project's Tables folder.
         table_suffix (str): Appended to the names of the soft count tables saved in the project (see soft_counts_from_embeddings), so that readouts of several models can run in parallel.
+        cluster_mode (bool): Contrastive models only: True embeds the backbone output (the embedding used for clustering),
+            False the output of the projection head (the default until 0.9.1). None (default): True. Always True for
+            embedding_space="views" and "bottleneck", which are computed from the backbone output.
         embedding_space (str): Contrastive models trained with the regression teacher: "bottleneck" (default whenever the
             checkpoint has a regression bottleneck, unnormalized), "views" (predicted regression views, columns not
             standardized), or "backbone" (backbone output, columns standardized). None (default) selects "bottleneck"
@@ -1187,6 +1190,8 @@ def embedding_per_video(
     if social_share is not None and projection is not None:
         raise ValueError("social_share rescales backbone columns: use view_weights={\"social\": ...} in the view space "
                          "or embedding_space=\"backbone\".")
+    if cluster_mode is None:  # "backbone" is the backbone output (until 0.9.1 the projection head output by default)
+        cluster_mode = True
     if projection is not None:
         project_to_views(np.zeros((1, projection_input_dim(projection)), dtype=np.float32), projection, view_weights)  # input check
         # The view space and the bottleneck are computed from the backbone output (with cluster_mode=False the model
@@ -1297,6 +1302,9 @@ def embedding_per_video(
             tab_tuple=deepof.utils.get_dt(processed_exp[0],key)
             tab_tuple = (reorder_and_reshape(tab_tuple[0], n_channels),np.expand_dims(tab_tuple[1],-1))
         
+            if len(tab_tuple[0]) == 0:  # video shorter than one window: no embedding (until 0.9.1 an AttributeError)
+                keys_to_drop.append(out_key)
+                continue
             x_all = torch.as_tensor(tab_tuple[0], dtype=torch.float32, device=device)
             a_all = torch.as_tensor(tab_tuple[1], dtype=torch.float32, device=device)
             if contrastive:  # trained on edges recomputed from the (augmented) nodes, see contrastive_edges
@@ -1360,9 +1368,10 @@ def embedding_per_video(
     if len(keys_to_drop) > 0:
         for key in keys_to_drop:
             if exp_conds is not None:
-                del exp_conds[key]
+                exp_conds.pop(key, None)
         print(
-            f'\033[33mInfo! Removed keys {str(keys_to_drop)} As table segments contained only NaNs!\033[0m'
+            f'\033[33mInfo! Removed keys {str(keys_to_drop)} as their tables contained only NaNs or were shorter than '
+            f'one window ({window_size} frames)!\033[0m'
         )
 
     

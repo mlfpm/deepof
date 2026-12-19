@@ -217,7 +217,7 @@ class DataManager:
                         a = int(arr[0])
                         b = int(arr[1])
                         expected = b - a + 1
-                        assert (b > a) and (n_loaded == expected), "Given load range is invalid!"
+                        assert (b >= a) and (n_loaded == expected), "Given load range is invalid!"  # [a, a]: one row
 
                         index_strings = self._make_legacy_index_strings_from_end(
                             end_ns=end_ns,
@@ -387,7 +387,7 @@ class DataManager:
     
     def _parse_columns_to_tuples(self, df: pd.DataFrame) -> pd.DataFrame:
         parsed_cols = []
-        axis_labels = {"x", "y"}
+        axis_labels = {"x", "y", "rho", "phi"}  # Cartesian and polar coordinates (polar came back flat until 0.9.1)
         tuple_pattern = re.compile(r'^\(([^)]+)\)$')
         for col in df.columns:
             if isinstance(col, tuple):

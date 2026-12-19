@@ -3451,6 +3451,9 @@ def animate_skeleton(
         in_roi_bodyparts=in_roi_criterion,
     )
 
+    if selected_cluster is not None and embeddings is not None and soft_counts is None:
+        raise ValueError("selected_cluster needs soft_counts.")
+
     # Small helper to normalize animal id arguments to a list of strings
     def _normalize_id_list(ids, default):
         if ids is None:
@@ -3512,7 +3515,9 @@ def animate_skeleton(
 
     if embeddings is not None:
         cur_embeddings = get_dt(embeddings, experiment_id)
-        cur_soft_counts = get_dt(soft_counts, experiment_id)
+        # Without soft counts all frames form one cluster (embedding not colored by cluster; failed until 0.9.1)
+        cur_soft_counts = (get_dt(soft_counts, experiment_id) if soft_counts is not None
+                           else np.ones((cur_embeddings.shape[0], 1), dtype=np.float32))
     else:
         cur_embeddings = None
         cur_soft_counts = None

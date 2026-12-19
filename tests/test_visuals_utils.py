@@ -1476,3 +1476,21 @@ def test_supervised_summary_and_custom_colors_edge_cases(tmp_path):
     for names, ids in ((["custom-fresh"], None), (["B_custom-fresh"], ["B"])):
         color = deepof.visuals_utils.get_behavior_colors(names, animal_ids=ids, custom_behaviors=[fresh])[0]
         assert isinstance(color, str) and color.startswith("#"), color
+
+
+def test_roi_filters_match_whole_animal_ids():
+    """The ROI filters assign behaviors to animals by whole ids ("mouse1" is not part of "mouse10_climb"), and a
+    behavior of two animals belongs to both (until 0.9.1 prefix / substring matching)."""
+    n = 6
+    info = {"time": np.arange(n), "mouse1": np.array([1, 1, 1, 0, 0, 0], bool),
+            "mouse10": np.array([0, 0, 1, 1, 1, 1], bool)}
+    sup = pd.DataFrame({"mouse1_climb": np.ones(n), "mouse10_climb": np.ones(n), "mouse1_mouse10_nose2nose": np.ones(n)})
+    out = get_supervised_behaviors_in_roi(sup.copy(), info, ["mouse1"], roi_mode="behaviorwise")
+    assert out["mouse1_climb"].notna().tolist() == [True, True, True, False, False, False]
+    assert out["mouse10_climb"].isna().all()
+    assert out["mouse1_mouse10_nose2nose"].notna().tolist() == [False, False, True, False, False, False]
+    out = get_supervised_behaviors_in_roi(sup.copy(), info, ["mouse10"], roi_mode="behaviorwise")
+    assert out["mouse1_climb"].isna().all() and out["mouse1_mouse10_nose2nose"].notna().sum() == 1
+    assert list(get_behavior_frames_in_roi("mouse10_climb", info, ["mouse1", "mouse10"])) == [2, 3, 4, 5]
+    assert list(get_behavior_frames_in_roi("mouse1_mouse10_nose2nose", info, ["mouse10"])) == [2]
+    assert list(get_behavior_frames_in_roi(None, info, ["mouse1"])) == [0, 1, 2]
