@@ -29,6 +29,7 @@ Changed
 - Updated arena video export to display continuous behavior values when detected, and changed the "no behavior" error in ``plot_behavior_trends`` to a warning.
 - Added minimum movement threshold to distance measurement and extended plotting functions to accept lists of ROI numbers (combined with OR logic).
 - Cleaned and aligned runtime dependency constraints across ``requirements.txt``, ``setup.py``, and ``pyproject.toml`` for Python 3.10/3.11 compatibility.
+- Renamed Contrastive checkpoints to match VaDE / VQVAE: ``best_model_val.pth`` holds the epoch with the lowest validation loss and ``epoch_<n>.pth`` a snapshot every 10 epochs (previously both were written as ``best_model_val_<n>.pth``); ``last_model.pth`` is unchanged. Code that loaded ``best_model_val_<last epoch>.pth`` should load ``epoch_<last epoch>.pth`` or ``last_model.pth``.
 
 Removed
 -------
@@ -43,6 +44,7 @@ Bug Fixes
 - Fixed DuckDB portability and locking: added ``_rebase_duckdb_paths`` on project load, lock retry waiting in ``DataManager._connect_waiting_for_lock``, and ``DELETE`` + ``INSERT`` in ``DataManager.save`` when ``_dm_time_meta`` lacks a primary key.
 - Fixed DistributedDataParallel (DDP) training in ``fit_contrastive`` (materialize lazy CensNet parameters before DDP wrapping) and ``teacher_model.py`` (pass ``ddp_shard=False`` to teacher data loaders).
 - Fixed silent ``loss_space`` fallback in ``train_deepof_model`` and removed duplicated default definitions across training entry points.
+- Fixed Contrastive best-checkpoint loading: the model returned as best by validation loss was always the final-epoch model, since ``best_model_val_<n>.pth`` was never found. It now loads ``best_model_val.pth`` together with the view projection (regression head) stored with that checkpoint, so weights and readout head always come from the same epoch; a best checkpoint left in the run folder by an earlier training is no longer loaded.
 - Fixed all-NaN video dropping in preprocessing when derived kinematics/social columns are present.
 - Fixed legend display in ``plot_enrichment`` when experimental conditions have more than two values.
 - Fixed numba precision conversion crashes on some systems when ``bit_precision`` is below 64.

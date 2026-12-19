@@ -169,7 +169,7 @@ def get_behavior_colors(behaviors: list, animal_ids: Union[list, pd.DataFrame]=N
             supervised = [custom_behavior.name for custom_behavior in custom_behaviors] + supervised
             supervised_colors.update({
                 custom_behavior.name: (
-                    next(palette) if custom_behavior.color is None
+                    next(palette)[0] if custom_behavior.color is None  # the palette holds color pairs (one per animal)
                     else (custom_behavior.color if isinstance(custom_behavior.color, str) else custom_behavior.color[0])
                 )
                 for custom_behavior in custom_behaviors
@@ -188,7 +188,7 @@ def get_behavior_colors(behaviors: list, animal_ids: Union[list, pd.DataFrame]=N
             supervised = [animal_ids[0] + "_" + custom_behavior.name for custom_behavior in custom_behaviors] + supervised
             supervised_colors.update({
                 animal_ids[0] + "_" + custom_behavior.name: (
-                    next(palette) if custom_behavior.color is None
+                    next(palette)[0] if custom_behavior.color is None  # the palette holds color pairs (one per animal)
                     else (custom_behavior.color if isinstance(custom_behavior.color, str) else custom_behavior.color[0])
                 )
                 for custom_behavior in custom_behaviors

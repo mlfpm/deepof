@@ -1465,4 +1465,14 @@ def test_supervised_summary_and_custom_colors_edge_cases(tmp_path):
     assert colors_one[0] == "#123456"
     assert len(colors_one[1]) > 1 and colors_one[1].startswith("#")
 
-
+    # Direct call with a color that was never assigned (None): one hex color of the palette, not its pair of colors
+    fresh = DeepOF_behavior(
+        name="custom-fresh",
+        scope=Behavior_scope.INDIVIDUAL,
+        output_type=Behavior_output.BINARY,
+        compute=lambda ctx, aid: np.zeros(len(ctx.raw_coords), dtype=bool),
+        color=None,
+    )
+    for names, ids in ((["custom-fresh"], None), (["B_custom-fresh"], ["B"])):
+        color = deepof.visuals_utils.get_behavior_colors(names, animal_ids=ids, custom_behaviors=[fresh])[0]
+        assert isinstance(color, str) and color.startswith("#"), color

@@ -2971,3 +2971,71 @@ def test_contrastive_checkpoint_naming_and_prefetch_factor(tmp_path):
     assert "stage: best_val" in (run_dir / "best_model_val_info.txt").read_text()
     assert "stage: epoch_9" in (run_dir / "epoch_9_info.txt").read_text()
 
+
+def test_best_checkpoint_view_projection_matches_weights(tmp_path):
+    """load_best_checkpoints takes the view projection from the checkpoint it loads (weights and regression head of
+    the same epoch, on the CPU), keeps the current one when nothing is loaded and ignores a path of None (a file of an
+    earlier training in the same run folder); fit_contrastive returns model_val with the weights and the projection
+    stored in best_model_val.pth."""
+    utils = deepof.clustering.model_utils_new
+    proj = lambda v: {"weight": torch.full((2, 3), float(v)), "bias": torch.full((2,), float(v)), "layout": None}
+
+    def linear(value):
+        m = torch.nn.Linear(3, 2)
+        with torch.no_grad():
+            m.weight.fill_(value)
+        m.view_projection = proj(value)  # projection of the "last epoch"
+        return m
+
+    path = str(tmp_path / "best_model_val.pth")
+    utils.save_model_info(path, stage="best_val", epoch=0, model=linear(2.0),
+                          rebuild_spec={"view_projection": proj(2.0)})
+    model_val, model_score = utils.load_best_checkpoints(linear(1.0), path, str(tmp_path / "none.pth"), "cpu", True)
+    assert torch.all(model_val.weight == 2.0) and torch.all(model_val.view_projection["weight"] == 2.0)
+    assert torch.all(model_score.weight == 1.0) and torch.all(model_score.view_projection["weight"] == 1.0)
+    # save_weights=False or a path of None: weights and projection stay those of the last epoch (stale file ignored)
+    for args in ((path, None, "cpu", False), (None, None, "cpu", True)):
+        kept, _ = utils.load_best_checkpoints(linear(1.0), *args)
+        assert torch.all(kept.weight == 1.0) and torch.all(kept.view_projection["weight"] == 1.0)
+    if torch.cuda.is_available():  # map_location moves the stored projection to the GPU; readouts need it on the CPU
+        on_gpu, _ = utils.load_best_checkpoints(linear(1.0).cuda(), path, None, torch.device("cuda"), True)
+        assert on_gpu.weight.is_cuda and on_gpu.view_projection["weight"].device.type == "cpu"
+
+    # End to end with the regression teacher (bottleneck readout): model_val == best_model_val.pth
+    rng = np.random.default_rng(2)
+    T, N_nodes, E = 12, 4, 3
+    adj = np.zeros((N_nodes, N_nodes), dtype=np.float32)
+    for u, v in ((0, 1), (1, 2), (2, 3)):
+        adj[u, v] = adj[v, u] = 1.0
+    mk = lambda n: (rng.normal(size=(n, T, N_nodes * 3)).astype(np.float32),
+                    rng.normal(size=(n, T, E)).astype(np.float32),
+                    rng.uniform(0, np.pi, size=(n, T, 2)).astype(np.float32))
+    bps = ["Nose", "Center", "Spine_1", "Tail_base"]
+    meta = {
+        "node_columns": [(bp, c) for c in ("x", "y", "speed") for bp in bps],
+        "edge_columns": [("Nose", "Center"), ("Center", "Spine_1"), ("Spine_1", "Tail_base")],
+        "angle_columns": ["a0", "a1"], "frame_rate": 30.0, "window_step": 1, "node_channels": 3,
+    }
+    out = tmp_path / "e2e"
+    m, _, _, _ = deepof.clustering.training.train_deepof_model(
+        preprocessed_object=({"v0": mk(20), "v1": mk(20)}, {"v2": mk(12)}), adjacency_matrix=adj, meta_info=meta,
+        model_name="Contrastive", encoder_type="TCN", latent_dim=8, epochs=3, batch_size=8,
+        tcn_conv_filters=8, tcn_kernel_size=2, tcn_conv_stacks=1, tcn_conv_dilations=(1, 2),
+        contrastive_window=6, aug_min_shift=1, aug_max_shift=1, aug_p_shift=0.5,
+        aug_p_rot=0.0, aug_p_interp=0.0, aug_p_noise=0.0, aug_p_node_drop=0.0,
+        predictive_weight=0.0, use_ddp=False, save_weights=True, random_seed=0,
+        output_path=str(out), h5_dataset_folder=str(tmp_path / "h5"),
+        use_turtle_teacher=True, teacher_mode="regression", regression_bottleneck_dim=8,
+        include_nodes_view=False, include_edges_view=True, pca_edges_dim=2, include_angles_view=True,
+        loss_space="bottleneck", contrastive_loss_function="softclt", contrastive_weight=0.25,
+    )
+    ckpt = torch.load(out / "models" / "contrastive" / "run_0" / "best_model_val.pth", map_location="cpu",
+                      weights_only=False)
+    stored = ckpt["rebuild_spec"]["view_projection"]
+    assert m.view_projection["weight"].device.type == "cpu"
+    for key in ("weight", "bias"):
+        assert torch.equal(m.view_projection[key], stored[key].float())
+    for key, value in stored["bottleneck"].items():
+        assert torch.equal(m.view_projection["bottleneck"][key], value.float())
+    for key, value in m.state_dict().items():
+        assert torch.equal(value.cpu(), ckpt["state_dict"][key].cpu()), key

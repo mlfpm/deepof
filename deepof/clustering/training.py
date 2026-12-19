@@ -2043,7 +2043,6 @@ def fit_VQVAE(
         if improved_score and epoch > score_start_epoch: # pragma: no cover
             best_score = score_value
             best_score_val = v_total
-            best_score_view_proj = rebuild_spec.get("view_projection")
             if common_cfg.save_weights and is_main:
                 save_model_info(
                     best_path_score,
@@ -2084,8 +2083,9 @@ def fit_VQVAE(
 
     # Load states of best val and score models
     unwrap_dp(model).train_batch_size = common_cfg.batch_size  # used as inference batch size
-    model_val, model_score = load_best_checkpoints(
-        model, best_path_val, best_path_score, device, common_cfg.save_weights
+    model_val, model_score = load_best_checkpoints(  # only checkpoints this training saved (not of an earlier one)
+        model, best_path_val if math.isfinite(best_val) else None,
+        best_path_score if math.isfinite(best_score) else None, device, common_cfg.save_weights
     )
 
     if writer:
@@ -2512,8 +2512,6 @@ def fit_contrastive(
 
     # Set up best-val and best-score saving
     ckpt_dir, best_path_val, best_path_score, _ = ckpt_paths("contrastive", common_cfg=common_cfg)
-    best_val_view_proj = None
-    best_score_view_proj = None
     best_val = float("inf")
     best_score = -float("inf")
     best_score_val = float("inf")
@@ -2658,7 +2656,6 @@ def fit_contrastive(
         # Save global best model based on total validation loss
         if v_total < best_val:
             best_val = v_total
-            best_val_view_proj = rebuild_spec.get("view_projection")
             if common_cfg.save_weights and is_main:
                 save_model_info(best_path_val, stage="best_val", **ckpt_meta)
                 print(f"  Saved best VAL model -> {best_path_val} (val: {best_val:.4f})")
@@ -2682,7 +2679,6 @@ def fit_contrastive(
         if improved_score and epoch > score_start_epoch: # pragma: no cover
             best_score = score_value
             best_score_val = v_total
-            best_score_view_proj = rebuild_spec.get("view_projection")
             if common_cfg.save_weights and is_main:
                 save_model_info(
                     best_path_score,
@@ -2726,15 +2722,12 @@ def fit_contrastive(
 
     # Load states of best val and score models
     unwrap_dp(model).train_batch_size = common_cfg.batch_size  # used as inference batch size
-    model_val, model_score = load_best_checkpoints(
-        model, best_path_val, best_path_score, device, common_cfg.save_weights
-    )
+    # Projection of the last epoch; load_best_checkpoints replaces it with the one stored in a loaded checkpoint, so
+    # weights and regression head always come from the same epoch (also after a resume or with save_weights=False)
     unwrap_dp(model).view_projection = rebuild_spec.get("view_projection")
-    unwrap_dp(model_val).view_projection = (
-        best_val_view_proj if best_val_view_proj is not None else rebuild_spec.get("view_projection")
-    )
-    unwrap_dp(model_score).view_projection = (
-        best_score_view_proj if best_score_view_proj is not None else rebuild_spec.get("view_projection")
+    model_val, model_score = load_best_checkpoints(  # only checkpoints this training saved (not of an earlier one)
+        model, best_path_val if math.isfinite(best_val) else None,
+        best_path_score if math.isfinite(best_score) else None, device, common_cfg.save_weights
     )
 
     if writer:
@@ -3160,8 +3153,9 @@ def fit_VADE(
 
     # Load states of best val and score models
     unwrap_dp(model).train_batch_size = common_cfg.batch_size  # used as inference batch size
-    model_val, model_score = load_best_checkpoints(
-        model, best_path_val, best_path_score, device, common_cfg.save_weights
+    model_val, model_score = load_best_checkpoints(  # only checkpoints this training saved (not of an earlier one)
+        model, best_path_val if math.isfinite(best_val) else None,
+        best_path_score if math.isfinite(best_score) else None, device, common_cfg.save_weights
     )
 
     if writer:

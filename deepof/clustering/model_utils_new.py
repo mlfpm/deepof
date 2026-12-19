@@ -1992,8 +1992,8 @@ def project_to_views(embedding: np.ndarray, projection: dict, view_weights: Opti
 
 def load_best_checkpoints(
     model: nn.Module,
-    best_path_val: str,
-    best_path_score: str,
+    best_path_val: Optional[str],
+    best_path_score: Optional[str],
     device: torch.device,
     save_weights: bool,
 ) -> Tuple[nn.Module, nn.Module]:
@@ -2001,12 +2001,15 @@ def load_best_checkpoints(
     Loads the best-val and best-score checkpoints into two separate model copies.
 
     Returns the best-val model and best-score model, both unwrapped from DataParallel.
-    If a checkpoint does not exist, the corresponding model retains its current weights.
+    If a checkpoint does not exist (or its path is None: the training saved none, so a file of the same name is from an
+    earlier training in the same run folder), the corresponding model retains its current weights (and view projection).
+    A loaded checkpoint that stores a view projection (contrastive models with the regression teacher) also sets the
+    model's view_projection, so the weights and the regression head used for the readout are from the same epoch.
 
     Args:
         model (nn.Module): Current model (possibly DataParallel-wrapped).
-        best_path_val (str): Path to the best-validation checkpoint.
-        best_path_score (str): Path to the best-score checkpoint.
+        best_path_val (str, optional): Path to the best-validation checkpoint, None to keep the current weights.
+        best_path_score (str, optional): Path to the best-score checkpoint, None to keep the current weights.
         device (torch.device): Device for loading weights.
         save_weights (bool): Whether weight saving was enabled during training.
 
@@ -2015,12 +2018,12 @@ def load_best_checkpoints(
     """
     model_score = copy.deepcopy(model)
 
-    if save_weights and os.path.exists(best_path_val):
-        ckpt = torch.load(best_path_val, map_location=device, weights_only=False)
-        unwrap_dp(model).load_state_dict(ckpt["state_dict"], strict=False)
-
-    if save_weights and os.path.exists(best_path_score):
-        ckpt = torch.load(best_path_score, map_location=device, weights_only=False)
-        unwrap_dp(model_score).load_state_dict(ckpt["state_dict"], strict=False)
+    for target, path in ((model, best_path_val), (model_score, best_path_score)):
+        if save_weights and path and os.path.exists(path):
+            ckpt = torch.load(path, map_location=device, weights_only=False)
+            unwrap_dp(target).load_state_dict(ckpt["state_dict"], strict=False)
+            spec = ckpt.get("rebuild_spec") or {}
+            if spec.get("view_projection") is not None:  # on the CPU, as load_model_from_ckpt (map_location=device)
+                unwrap_dp(target).view_projection = _projection_on_cpu(spec["view_projection"])
 
     return unwrap_dp(model), unwrap_dp(model_score)
