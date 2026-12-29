@@ -1510,3 +1510,25 @@ def test_get_graph_dataset_without_preprocessing():
         i, j = names.index(edge[0]), names.index(edge[1])
         assert np.allclose(weighted[:, i, j], table[edge].to_numpy(), equal_nan=True)
         assert np.allclose(weighted[:, j, i], table[edge].to_numpy(), equal_nan=True)
+
+
+def test_subset_does_not_overwrite_the_project(tmp_path):
+    """Everything that would save a subset in the folder of the full project raises an error, before anything changes."""
+    project = create_project("test_multi_topview", animal_ids=["B", "W"])
+    subset = project.subset_experiments(keys=["test2"])
+    full = project._project_path, project._project_name
+    saved = os.path.join(*full, "Coordinates", "deepof_coordinates.pkl")
+    before = os.path.getmtime(saved) if os.path.exists(saved) else None
+    conditions = tmp_path / "conditions.csv"
+    conditions.write_text("experiment_id,CSDS\ntest2,A\n")
+    old_conditions = subset._exp_conditions
+    for action in (lambda: subset.save(), lambda: subset.save(timestamp=False), lambda: subset.load_exp_conditions(str(conditions)),
+                   lambda: subset.load_start_markers(str(conditions)), lambda: subset.edit_arenas(),
+                   lambda: subset.set_supervised_parameters({"climb_tol": 0.2}),
+                   lambda: subset.subset_experiments().save()):
+        with pytest.raises(RuntimeError, match="subset"):
+            action()
+    assert subset._exp_conditions is old_conditions
+    assert set(subset.supervised_annotation().keys()) == {"test2"}  # works, but is only returned
+    assert subset.get_supervised_parameters()
+    assert (os.path.getmtime(saved) if os.path.exists(saved) else None) == before

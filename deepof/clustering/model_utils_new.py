@@ -1769,6 +1769,29 @@ def print_model_info(ckpt_path: str) -> None:
     print(rule + "\n")
 
 
+def _restore_0_9_0_modules(model: nn.Module, state: dict) -> dict:
+    """Give a rebuilt model the modules of deepof 0.9.0 that a checkpoint contains, returns the state with the current
+    names. TCN blocks of 0.9.0 had batch normalization layers (bn1, bn2; now n1, n2 and off for old models), and the
+    soft counts of its VQ-VAE were inverse squared distances."""
+    from deepof.clustering.models_new import TemporalBlockPT, VectorQuantizerPT
+
+    old_name = re.compile(r"(tcn\.blocks\.\d+)\.bn([12])\.")
+    if any(old_name.search(key) for key in state):
+        state = {old_name.sub(r"\1.n\2.", key): value for key, value in state.items()}
+        for block in model.modules():
+            if isinstance(block, TemporalBlockPT):
+                block.n1 = nn.BatchNorm1d(block.conv1.out_channels, eps=1e-3).to(block.conv1.weight.device)
+                block.n2 = nn.BatchNorm1d(block.conv2.out_channels, eps=1e-3).to(block.conv2.weight.device)
+                block.use_batch_norm = True
+    quantizer = getattr(model, "vq_layer", None)
+    if isinstance(quantizer, VectorQuantizerPT) and "vq_layer.code_variance" not in state:
+        quantizer.inverse_distance_counts = True
+        codebook, count = state["vq_layer.codebook"], quantizer.ema_count
+        state = {**state, "vq_layer.code_variance": quantizer.code_variance, "vq_layer.ema_count": count,
+                 "vq_layer.ema_sum": codebook * count.to(codebook.device)}
+    return state
+
+
 def load_model_from_ckpt(path: str, device=None, strict: bool = False, print_info: bool = True):
     """
     Load a single model checkpoint saved via save_model_info(..., save_bundle=True)
@@ -1827,7 +1850,7 @@ def load_model_from_ckpt(path: str, device=None, strict: bool = False, print_inf
             input_shape=tuple(spec["x_shape"]),
             edge_feature_shape=tuple(spec["a_shape"]),
             adjacency_matrix=np.asarray(spec["adjacency_matrix"]),
-            window_len=int(spec.get("window_len", 12)), 
+            window_len=int(spec.get("window_len") or spec["x_shape"][0] // 2),  # (deepof <= 0.9.0: always half)
             latent_dim=int(spec["latent_dim"]),
             encoder_type=str(spec["encoder_type"]),
             use_gnn=bool(spec.get("use_gnn", True)),
@@ -1880,6 +1903,16 @@ def load_model_from_ckpt(path: str, device=None, strict: bool = False, print_inf
     model.to(device)
     model.eval()
     _materialize_encoder(model, tuple(spec["x_shape"]), tuple(spec["a_shape"]), device)
+    state = _restore_0_9_0_modules(model, state)
+    if str(spec["encoder_type"]).lower() != "tcn" and not ({"deepof_version", "input_layout"} & spec.keys()):
+        # The recurrent and transformer networks changed after 0.9.0, their old weights do not fit
+        current = model.state_dict()
+        if current.keys() != state.keys() or any(current[key].shape != state[key].shape for key in current):
+            raise RuntimeError(
+                f"{path}: this {model_name} model with a {spec['encoder_type']} encoder was trained with deepof 0.9.0 or "
+                "older. These networks have changed since, so it can not be loaded. Please train it again, or use "
+                "deepof 0.9.0 to work with it. (Old models with a TCN encoder can be loaded.)"
+            )
     rep = model.load_state_dict(state, strict=strict)
     model.eval()
     model.train_batch_size = spec.get("batch_size")  # None for checkpoints saved before this was stored

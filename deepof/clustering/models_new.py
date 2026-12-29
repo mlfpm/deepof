@@ -1378,6 +1378,7 @@ class VectorQuantizerPT(nn.Module):
         # Running mean of the squared distance to the assigned code per latent dimension (training batches); sets the
         # sharpness of the soft counts
         self.register_buffer("code_variance", torch.ones(()))
+        self.inverse_distance_counts = False  # soft counts of deepof 0.9.0, set when such a model is loaded
         # EMA mode: running share of the batch windows per code and running sum of their encoder outputs / batch size
         self.register_buffer("ema_count", torch.full((n_components,), 1.0 / n_components))
         self.register_buffer("ema_sum", self.codebook.detach().clone() / n_components)
@@ -1485,7 +1486,11 @@ class VectorQuantizerPT(nn.Module):
 
     def _soft_counts(self, distances: torch.Tensor) -> torch.Tensor:
         """Posterior of an isotropic Gaussian mixture with equal weights around the codes, with the running
-        per-dimension variance of the assignments: softmax(-d / (2 * variance))."""
+        per-dimension variance of the assignments: softmax(-d / (2 * variance)). Models of deepof 0.9.0 keep their
+        normalized inverse squared distances."""
+        if self.inverse_distance_counts:
+            similarity = 1.0 / distances.clamp_min(1e-12) ** 2
+            return similarity / similarity.sum(dim=1, keepdim=True)
         return F.softmax(-distances.clamp_min(0) / (2.0 * self.code_variance.clamp_min(1e-8)), dim=1)
     
 

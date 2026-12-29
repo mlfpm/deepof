@@ -2228,8 +2228,57 @@ def align_windows(nodes: np.ndarray, n_nodes: int, center: int, align: int, chun
     return nodes
 
 
+def pair_tables_and_videos(table_list: list, video_list: list) -> tuple:
+    """Pairs tables and videos by their names.
+
+    The key of a file is its name up to "DLC", or up to the first dot without "DLC". Files with the same key belong
+    together. Without an equal key, one key has to be contained in the other as a whole part of the name (e.g. "mouse1" and
+    "mouse1_labeled" or "labels.mouse1", but not "mouse1" and "mouse10").
+
+    Args:
+        table_list (list): File names of the tables.
+        video_list (list): File names of the videos, one per table.
+
+    Returns:
+        tuple: Tables and videos as dictionaries with the same keys (the keys of the tables), in the order of table_list.
+    """
+    def keys_of(files, kind):
+        keys = {}
+        for file in files:
+            found = re.findall("(.*?)DLC", file)
+            keys.setdefault(found[0] if found else file.split(".")[0], []).append(file)
+        double = {key: names for key, names in keys.items() if len(names) > 1}
+        if double:
+            raise ValueError(f"Several {kind} have the same name up to \"DLC\" or the first dot, please rename them: {double}")
+        return {key: names[0] for key, names in keys.items()}
+
+    def contains(name, part):
+        return bool(part) and re.search(rf"(?<![A-Za-z0-9]){re.escape(part)}(?![A-Za-z0-9])", name) is not None
+
+    tables, videos = keys_of(table_list, "tables"), keys_of(video_list, "videos")
+    pairs = {key: key for key in tables if key in videos}
+    free_videos = [key for key in videos if key not in pairs]
+    problems = {}
+    # Longest names first: "a_b_labeled" belongs to "a_b", so only "a_labeled" is left for "a"
+    for key in sorted((key for key in tables if key not in pairs), key=len, reverse=True):
+        fits = {video: min(len(video), len(key)) for video in free_videos if contains(video, key) or contains(key, video)}
+        best = [video for video, length in fits.items() if length == max(fits.values())]
+        if len(best) == 1:
+            pairs[key] = best[0]
+            free_videos.remove(best[0])
+        else:
+            problems[tables[key]] = [videos[video] for video in best]
+    if problems:
+        raise ValueError(
+            "Tables and videos are matched by their names, but for these tables there is no video, or no unique one "
+            f"(possible videos in brackets): {problems}. Please give every table and its video the same name (up to \"DLC\" "
+            "or the file ending).")
+    return tables, {key: videos[pairs[key]] for key in tables}
+
+
 def align_embeddings_at_key(embeddings, supervised_annotations, key, window_size=None, alignment_mode="center"):
-    """returns mid-sections of current embedding and supervised_annotations at key"""
+    """returns mid-sections of current embedding and supervised_annotations at key. alignment_mode "center": every window
+    gets the label of its centre frame; "any": a behavior counts if it occurs in any frame of the window"""
 
     assert key in embeddings.keys() and key in supervised_annotations.keys(), "No mebeddings-supervised alignment possible! Key not found in at least one of both table dicts!"
 
@@ -2257,11 +2306,14 @@ def align_embeddings_at_key(embeddings, supervised_annotations, key, window_size
         # Per-window OR for binary labels: trailing rolling max over each window.
         cur_supervised_aligned = (
             cur_supervised
-            .rolling(window=window_size, min_periods=window_size)  # trailing window (aligns with window start after reset)
+            .rolling(window=window_size, min_periods=window_size)  # trailing window
             .max()
             .reset_index(drop=True)
         ) 
-        cur_supervised_aligned = cur_supervised_aligned.iloc[start:end].reset_index(drop=True)  #.iloc[window_size-1:window_size-1+cur_embeddings.shape[0]].reset_index(drop=True)
+        # The rolling maximum in row t covers the frames t - window_size + 1 to t: window i ends in row i + window_size - 1
+        cur_supervised_aligned = cur_supervised_aligned.iloc[
+            window_size - 1:window_size - 1 + cur_embeddings.shape[0]
+        ].reset_index(drop=True)
 
     else:
         raise NotImplementedError("Error, only \"center\" and \"any\" modes are available")

@@ -1117,11 +1117,13 @@ def plot_enrichment(
         exp_condition_order = np.unique(list(exp_conditions.values())).astype(str)
 
 
+    frame_weights = {}  # original frames per kept frame of each experiment
     # Preprocess information given for time binning
     if supervised_annotations is not None:
         bin_info_time = _preprocess_time_bins(
             coordinates, bin_size, bin_index, precomputed_bins, 
             tab_dict_for_binning=supervised_annotations, start_marker=start_marker, samples_max=samples_max,
+            frame_weights=frame_weights,
         )
     else:
         tab_dict_for_binning = soft_counts
@@ -1131,6 +1133,7 @@ def plot_enrichment(
         bin_info_time = _preprocess_time_bins(
             coordinates, bin_size, bin_index, precomputed_bins, 
             tab_dict_for_binning=tab_dict_for_binning, start_marker=start_marker, samples_max=samples_max,
+            frame_weights=frame_weights,
         )
     
     bin_info = _apply_rois_to_bin_info(coordinates, roi_number, bin_info_time, in_roi_criterion, invert_roi=invert_roi)
@@ -1199,7 +1202,9 @@ def plot_enrichment(
     else:
         y_axis_label = f"time on cluster [{unit_time}]"
         enrichment["time on cluster"] = (
-            enrichment["time on cluster"]*TimeUnit.parse(unit_time).factor(coordinates._frame_rate)
+            enrichment["time on cluster"]
+            * enrichment["exp_id"].map(frame_weights)
+            * TimeUnit.parse(unit_time).factor(coordinates._frame_rate)
         )
 
     
@@ -4613,6 +4618,7 @@ def plot_behavior_trends(
     bin_lengths = [sublist[1] - sublist[0] for sublist in custom_time_bins]
 
     multi_bin_info={}
+    frame_weights = {}  # original frames per kept frame of each bin and experiment
     # Create bin_info objects for each custom time bin
     warned = set()
     for j, (bin_start, bin_end) in enumerate(custom_time_bins):
@@ -4621,6 +4627,7 @@ def plot_behavior_trends(
         bin_info_time = _preprocess_time_bins(
         coordinates, bin_index=bin_start, bin_size=bin_end-bin_start+1, start_marker=start_marker, samples_max=int(samples_max/len(custom_time_bins)),
         tab_dict_for_binning=table_dicts, given_in_frames=True, warned=warned,
+        frame_weights=frame_weights.setdefault(j, {}),
         )
 
         # Create ROI bins
@@ -4756,7 +4763,9 @@ def plot_behavior_trends(
                             )
                         else: #don't normalize
                             behavior_timebin = (
-                                np.nansum(vals[val_mask])*TimeUnit.parse(unit_time).factor(coordinates._frame_rate)
+                                np.nansum(vals[val_mask])
+                                * frame_weights[j][key]
+                                * TimeUnit.parse(unit_time).factor(coordinates._frame_rate)
                                 if np.any(val_mask)
                                 else np.nan
                             )

@@ -574,12 +574,12 @@ def _preprocess_embedding_evaluation(
 
         row = {"behavior": beh, "n_windows": n, "pos_windows": n_pos, "pos_rate": pos_rate}
 
-        # Too few positives → NaN metrics
-        if n_pos < minimum_number_of_positives or X.size == 0: # pragma: no cover
+        # Too few windows with, or too few without the behavior (nothing to compare with) → NaN metrics
+        if min(n_pos, n - n_pos) < minimum_number_of_positives or X.size == 0:
             warning_message = (
                 "\033[38;5;208m\n"
                 f"Warning! Not enough instances found of behavior {beh} within supervised_annotations.\n"
-                f"Found {n_pos}, needed {minimum_number_of_positives}. You can adjust \"minimum_number_of_positives\" but measures may become imprecise."
+                f"Found {n_pos} windows with and {n - n_pos} without it, needed {minimum_number_of_positives} each. You can adjust \"minimum_number_of_positives\" but measures may become imprecise."
                 "\033[0m"
             )
             warnings.warn(warning_message)
@@ -1226,7 +1226,8 @@ def _get_full_range_bins(start_frames: dict[str, int], table_lengths: dict[str, 
 
 
 def _downsample_bins(
-    bin_info: Any, samples_max: int, down_sample: bool, warned: Optional[set] = None
+    bin_info: Any, samples_max: int, down_sample: bool, warned: Optional[set] = None,
+    frame_weights: Optional[dict] = None,
 ) -> Any:
     """Downsamples bin indices if they exceed the maximum allowed samples.
 
@@ -1238,6 +1239,8 @@ def _downsample_bins(
             been issued. If None, warnings are always shown. If provided, each
             warning is shown at most once and its key is added to the set.
             Tracked key: "downsampled".
+        frame_weights (dict, optional): Filled with the number of original frames that each kept frame stands for,
+            per experiment (1 without downsampling). Frame counts need this factor to be converted to time.
     """
     downsampled_info = {}
     downsampled_at_all = False
@@ -1253,6 +1256,9 @@ def _downsample_bins(
             downsampled_info[key] = indices[selected_indices]
         else:
             downsampled_info[key] = indices
+        if frame_weights is not None:
+            thinned = down_sample and full_length > samples_max
+            frame_weights[key] = full_length / samples_max if thinned else 1.0
 
     if downsampled_at_all and (warned is None or "downsampled" not in warned):
         print(
@@ -1362,6 +1368,7 @@ def _preprocess_time_bins(
     start_times: dict = None,
     table_lengths: dict = None,
     align_lengths: bool = True,
+    frame_weights: Optional[dict] = None,
 ):
     """
     Preprocesses various time-bin formats into a consistent dictionary of indices.
@@ -1394,6 +1401,8 @@ def _preprocess_time_bins(
             Tracked keys: "precomputed_ignores_args", "invalid_format_default",
             and all keys from _validate_and_warn and _downsample_bins
             ("pre_start", "truncated_bin", "downsampled").
+        frame_weights: Optional dictionary, filled with the number of original frames per kept frame of each experiment
+                       (see _downsample_bins).
         align_lengths: If True (default), all experiments are cut to the length of the shortest one, so that each
                        experiment has the same weight. If False, every experiment keeps its full selected range.
 
@@ -1469,7 +1478,7 @@ def _preprocess_time_bins(
             coordinates=coordinates, bin_size=60, bin_index=0,
             tab_dict_for_binning=tab_dict_for_binning, experiment_id=experiment_id,
             samples_max=samples_max, down_sample=down_sample,
-            warned=warned, align_lengths=align_lengths,
+            warned=warned, align_lengths=align_lengths, frame_weights=frame_weights,
         )
     
     # --- 3. Post-processing (a): ensuring bin length alignment ---
@@ -1480,9 +1489,11 @@ def _preprocess_time_bins(
     _validate_and_warn(result, table_lengths, coordinates._frame_rate, bin_size, warned)
 
     if samples_max is not None:
-        final_bins = _downsample_bins(result.bin_info, samples_max, down_sample, warned)
+        final_bins = _downsample_bins(result.bin_info, samples_max, down_sample, warned, frame_weights)
     else:
         final_bins = result.bin_info
+        if frame_weights is not None:
+            frame_weights.update({key: 1.0 for key in final_bins})
 
     return final_bins
 
@@ -3857,6 +3868,7 @@ def _return_supervised_summary(
     warned = set()
     start_times = coordinates.get_start_times(start_marker=start_marker)
     table_lengths = coordinates.get_table_lengths(tab_dict_for_binning=supervised_annotations)
+    frame_weights = {}  # original frames per kept frame of each bin and experiment
     for j, (bin_start, bin_end) in enumerate(custom_time_bins):
 
         # create full time bins covering entire signal
@@ -3871,6 +3883,7 @@ def _return_supervised_summary(
             warned=warned,
             start_times=start_times,
             table_lengths=table_lengths,
+            frame_weights=frame_weights.setdefault(j, {}),
         )
 
         # Create ROI bins
@@ -3919,7 +3932,7 @@ def _return_supervised_summary(
 
             if binary_units == "time":
                 # behaviors in requested time unit
-                values = n_true * TimeUnit.parse(unit_time).factor(frame_rate)
+                values = n_true * frame_weights[bin][exp_id] * TimeUnit.parse(unit_time).factor(frame_rate)
                 frame_row_behavior_1 = (
                     pd.Series(values, index=supervised_binary)
                     .to_frame()

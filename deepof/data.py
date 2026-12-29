@@ -565,18 +565,8 @@ class Project:
             table_list
         ), "Unequal number of videos and tables. Please check your file structure"
 
-
-        # Turn tables and videos into dictionaries with same keys
-        self.tables={}
-        self.videos={}
-        for i, tab in enumerate(table_list):
-            # Remove the DLC suffix from the table name
-            try:
-                tab_name = deepof.utils.re.findall("(.*?)DLC", tab)[0]
-            except IndexError: # pragma: no cover
-                tab_name = tab.split(".")[0]
-            self.tables[tab_name]=table_list[i]
-            self.videos[tab_name]=video_list[i]
+        # Turn tables and videos into dictionaries with same keys (matched by name, never by position)
+        self.tables, self.videos = deepof.utils.pair_tables_and_videos(table_list, video_list)
 
         # Verify that all videos have the same frame rate
         fpses={}
@@ -2921,6 +2911,7 @@ class Coordinates:
 
     def load_start_markers(self, filepath): # pragma: no cover
         """Load start markers analogous to experimental conditions and do some checks"""
+        self._raise_if_subset("load_start_markers")
         self._start_markers = deepof.utils.load_start_markers(filepath, self._frame_rate)
 
         # Save loaded conditions within project
@@ -2933,6 +2924,7 @@ class Coordinates:
             filepath (str): Path to the file containing the experimental conditions.
 
         """
+        self._raise_if_subset("load_exp_conditions")
         self._exp_conditions, self._animal_conditions = deepof.utils.load_exp_conditions(
             filepath, animal_ids=self._animal_ids, return_animal_conditions=True
         )
@@ -3090,6 +3082,7 @@ class Coordinates:
             verbose (bool): Whether to print the progress of the annotation.
 
         """
+        self._raise_if_subset("edit_arenas")
         if video_keys is None:
             video_keys = self._videos
         if arena_type is None:
@@ -3204,7 +3197,9 @@ class Coordinates:
                    has an allowed value (with match_all_conditions, each constraint needs to be met by some animal).
 
         Returns:
-            Coordinates: subset view/copy of the object.
+            Coordinates: subset view/copy of the object. It shares the project folder with the full project, so everything
+            that would save it there (save, load_exp_conditions, load_start_markers, edit_arenas,
+            set_supervised_parameters) raises an error: do this with the full project before taking the subset.
         """
 
         def _warn(msg: str):
@@ -3351,8 +3346,18 @@ class Coordinates:
         target._start_markers = _filter_dict(getattr(target, "_start_markers", None))
 
         target._table_paths = _filter_dict(getattr(target, "_table_paths", None))
+        target._is_subset = True  # saving it would overwrite the full project, see _raise_if_subset
 
         return target
+
+    def _raise_if_subset(self, action: str):
+        """Raises an error if this is a subset (subset_experiments), which shares the folder with the full project."""
+        if getattr(self, "_is_subset", False):
+            raise RuntimeError(
+                f"{action} is not possible for a subset of a project: it would overwrite the full project in "
+                f"{os.path.join(str(self._project_path), str(self._project_name))} with only {len(self._tables)} "
+                "experiment(s). Use the full project and take the subset (subset_experiments) afterwards."
+            )
 
     def save(self, file=None, filename: str = None, timestamp: bool = True):
         """Save the current state of the Coordinates object to a pickled file.
@@ -3362,6 +3367,7 @@ class Coordinates:
             filename (str): Name of the pickled file to store. If no name is provided, a default is used.
             timestamp (bool): Whether to append a time stamp at the end of the output file name.
         """
+        self._raise_if_subset("Saving")
 
         pkl_out = "{}{}.pkl".format(
             os.path.join(
@@ -4073,7 +4079,8 @@ class Coordinates:
         }
 
         self._supervised_parameters = defaults 
-        self.save(timestamp=False)   
+        if not getattr(self, "_is_subset", False):  # a subset only keeps them in memory
+            self.save(timestamp=False)
 
 
     # noinspection PyDefaultArgument
@@ -4087,6 +4094,7 @@ class Coordinates:
             defaults (dict): dictionary with overwritten parameters. Those not specified in the input retain their default values
 
         """
+        self._raise_if_subset("set_supervised_parameters")
         params = self.get_supervised_parameters()
 
         for k, v in hparams.items():
@@ -4318,7 +4326,11 @@ class Coordinates:
             connectivity=self._connectivity,
             exp_conditions=self._exp_conditions,
         )
-        self.save(file=supervised_annotation_instance, filename="supervised_annotations", timestamp=False)
+        if getattr(self, "_is_subset", False):
+            print("\033[33mInfo! The annotations of a subset are only returned, not saved as supervised_annotations.pkl: "
+                  "this file belongs to the full project.\033[0m")
+        else:
+            self.save(file=supervised_annotation_instance, filename="supervised_annotations", timestamp=False)
 
         return supervised_annotation_instance
 
@@ -5134,7 +5146,9 @@ class TableDict(dict):
 
         Args:
             time_bin_info (dict, optional): Pre-defined indices to sample for each key. 
-                                            If provided, sampling logic is bypassed. Defaults to None.
+                                            If provided, sampling logic is bypassed and the rows are returned in the
+                                            order of its keys, so that they match the data the indices were taken from.
+                                            Defaults to None.
             N_windows_tab (int): Max number of windows to sample from each recording if time_bin_info is not given.
             return_edges (bool): If True, returns a second dataset for edges.
             no_nans (bool): If True and time_bin_info is not given, only samples from rows without NaNs.
@@ -5152,9 +5166,12 @@ class TableDict(dict):
         output_time_bin_info = {}
 
         # Determine if we should use provided indices or generate new ones.
-        use_provided_indices = time_bin_info and set(self.keys()).issubset(time_bin_info.keys())
-        
-        for key in self.keys():
+        use_provided_indices = bool(time_bin_info)
+        missing = sorted(set(time_bin_info) - set(self.keys()))
+        if missing:
+            raise ValueError(f"time_bin_info contains experiments without data: {missing}.")
+
+        for key in (time_bin_info if use_provided_indices else self).keys():
             main_table, edge_table = self._get_data_tables(key)
 
             if use_provided_indices:

@@ -1177,6 +1177,12 @@ def _get_active_state_symbols(count_model, msm):
     n_msm = msm.n_states if hasattr(msm, "n_states") else None
     active_syms = None
 
+    # deeptime: the MSM keeps the count model of its connected microstates, which can be fewer than in count_model
+    # (e.g. without a microstate that only occurs at the start of a video)
+    symbols = getattr(getattr(msm, "count_model", None), "state_symbols", None)
+    if symbols is not None and not callable(symbols) and len(symbols) == n_msm:
+        return np.asarray(symbols, dtype=np.int32), n_msm
+
     for src in (count_model, msm):
         for attr in ("active_set", "state_symbols"):
             cand = getattr(src, attr, None)
@@ -1228,8 +1234,8 @@ def _fit_pcca_memberships(
     if n_active < 2:
         return None
 
-    if active_syms is None:
-        active_syms = np.arange(n_active, dtype=np.int32)
+    if active_syms is None:  # pragma: no cover
+        raise RuntimeError("Could not determine the microstates of the MSM. Check deeptime version.")
 
     K_request = int(min(N_clusters_per_gate, n_active))
     if K_request < 2:  # pragma: no cover
@@ -2783,8 +2789,8 @@ def _fit_msm_on_dtrajs(dtrajs: List[np.ndarray], lagtime: int) -> Optional[dict]
     finally:
         logger.setLevel(level)
     active, n_msm = _get_active_state_symbols(count_model, msm)
-    if active is None:
-        active = np.arange(n_msm or 0, dtype=np.int32)
+    if active is None:  # pragma: no cover
+        raise RuntimeError("Could not determine the microstates of the MSM. Check deeptime version.")
     if active.shape[0] < 2:  # pragma: no cover
         return None
     pi = np.maximum(np.asarray(msm.stationary_distribution, dtype=np.float64).reshape(-1), 0.0)
@@ -4024,6 +4030,10 @@ def annotate_time_chunks(
             file_name=file_name,
 )
 
+    # Only experiments with features and soft counts (e.g. empty tables have no soft counts)
+    comprehensive_features = comprehensive_features.filter_videos(
+        [key for key in comprehensive_features.keys() if key in soft_counts.keys()])
+
     first_key = list(comprehensive_features.keys())[0]
     feature_names = get_dt(comprehensive_features, first_key, only_metainfo=True)['columns']
 
@@ -4085,12 +4095,13 @@ def annotate_time_chunks(
     if samples is not None:
         samples = np.minimum(samples, sampled_features.shape[0])
 
-        random_idcs = np.random.default_rng(random_state).choice(
+        # sorted: the chunks stay ordered by experiment, as described by bin_info (needed by chunk_cv_splitter)
+        random_idcs = np.sort(np.random.default_rng(random_state).choice(
             range(sampled_features.shape[0]), samples, replace=False
-        )
+        ))
 
         sampled_features = sampled_features[random_idcs]
-        hard_counts = hard_counts[random_idcs]
+        hard_counts = hard_counts[random_idcs].reset_index(drop=True)
         bin_info = sample_from_idcs(bin_info, random_idcs)
 
     # Aggregate summary statistics per chunk, by either taking the average or running seglearn

@@ -1673,3 +1673,42 @@ def test_rolling_speed_column_order():
     speed = deepof.utils.rolling_speed(table, frame_rate=1)
     assert list(speed.columns) == order
     assert speed["Spine_1"].iloc[5:].gt(0).all() and speed[["Center", "Nose"]].fillna(0).eq(0).all().all()
+
+
+@pytest.mark.parametrize("tables, videos, expected", [
+    # sorting by name puts these videos in another order than their tables
+    (["vid1DLC_x.csv", "vid1_bDLC_x.csv"], ["vid1_b.mp4", "vid1.mp4"], {"vid1": "vid1.mp4", "vid1_b": "vid1_b.mp4"}),
+    (["m_2DLC_x.h5", "m_10DLC_x.h5"], ["m_10DLC_x_labeled.mp4", "m_2DLC_x_labeled.mp4"],
+     {"m_2": "m_2DLC_x_labeled.mp4", "m_10": "m_10DLC_x_labeled.mp4"}),
+    # different names with a common part
+    (["a.csv", "a_b.csv"], ["a_b_labeled.mp4", "a_labeled.mp4"], {"a": "a_labeled.mp4", "a_b": "a_b_labeled.mp4"}),
+])
+def test_pair_tables_and_videos(tables, videos, expected):
+    paired_tables, paired_videos = deepof.utils.pair_tables_and_videos(tables, videos)
+    assert paired_videos == expected and list(paired_tables.values()) == tables
+    assert list(paired_videos) == list(paired_tables)
+
+
+@pytest.mark.parametrize("tables, videos, message", [
+    (["mouse1.csv", "mouse10.csv"], ["mouse1.mp4", "mouse11.mp4"], "mouse10.csv"),  # no video
+    (["a.csv", "b.csv"], ["a.mp4", "x.mp4"], "b.csv"),
+    (["mouse.1.csv", "mouse.2.csv"], ["mouse.1.mp4", "mouse.2.mp4"], "same name"),  # one table was dropped silently
+    (["a_1.csv", "a_2.csv"], ["a.mp4", "b.mp4"], "a_[12].csv"),  # two tables for one video
+])
+def test_pair_tables_and_videos_errors(tables, videos, message):
+    with pytest.raises(ValueError, match=message):
+        deepof.utils.pair_tables_and_videos(tables, videos)
+
+
+@pytest.mark.parametrize("window", [4, 5])
+def test_align_embeddings_at_key_marks_the_right_windows(window):
+    """A behavior in frame 10: "any" marks all windows that contain the frame, "center" the one centred on it."""
+    labels = pd.DataFrame({"sniff": np.zeros(30)})
+    labels.iloc[10] = 1
+    embeddings = {"v": np.zeros((30 - window + 1, 2))}
+    marked = {}
+    for mode in ("any", "center"):
+        _, aligned = deepof.utils.align_embeddings_at_key(embeddings, {"v": labels}, "v", alignment_mode=mode)
+        assert not aligned["sniff"].isna().any()
+        marked[mode] = np.flatnonzero(aligned["sniff"]).tolist()
+    assert marked == {"any": list(range(10 - window + 1, 11)), "center": [10 - window // 2]}

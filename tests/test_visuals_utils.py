@@ -1494,3 +1494,63 @@ def test_roi_filters_match_whole_animal_ids():
     assert list(get_behavior_frames_in_roi("mouse10_climb", info, ["mouse1", "mouse10"])) == [2, 3, 4, 5]
     assert list(get_behavior_frames_in_roi("mouse1_mouse10_nose2nose", info, ["mouse10"])) == [2]
     assert list(get_behavior_frames_in_roi(None, info, ["mouse1"])) == [0, 1, 2]
+
+
+def test_embedding_evaluation_behavior_in_every_window():
+    """A behavior that occurs in all windows can not be separated from anything: NaN metrics, no crash."""
+    project = create_project("test_single_topview")
+    keys = list(project._tables.keys())
+    embeddings = random_embeddings(keys, 95, 10)
+    annotations = random_supervised(keys, 100, ["B_moving"])
+    for key in keys:
+        annotations[key]["B_moving"] = 1.0
+    with pytest.warns(UserWarning, match="0 without it"):
+        result = _preprocess_embedding_evaluation(
+            coordinates=project, embeddings=embeddings, supervised_annotations=annotations,
+            include_behaviors=["B_moving"], window_size=6, alignment_mode="any", minimum_number_of_positives=5)
+    assert result.pos_rate[0] == 1 and np.isnan(result.ap_mean[0])
+
+
+def test_downsampling_keeps_times():
+    """If only samples_max frames per video are used, behavior times still refer to the whole selected range."""
+    coords = create_project(
+        "test_single_topview",
+        exp_conditions={"test": pd.DataFrame({"CSDS": ["a"]}), "test2": pd.DataFrame({"CSDS": ["b"]})},
+    )
+    soft_counts = TableDict({k: np.tile([0.75, 0.25], (len(v), 1)) for k, v in coords._tables.items()}, typ="soft_counts")
+
+    weights = {}
+    bins = _preprocess_time_bins(coordinates=coords, samples_max=10, frame_weights=weights)
+    full = {k: len(v) for k, v in _preprocess_time_bins(coordinates=coords, samples_max=None).items()}
+    assert all(len(bins[k]) == 10 and np.isclose(weights[k] * 10, full[k]) for k in bins)
+    weights = {}
+    _preprocess_time_bins(coordinates=coords, samples_max=10, down_sample=False, frame_weights=weights)
+    assert set(weights.values()) == {1.0}  # (cut, not thinned out)
+
+    def enrichment(samples_max):
+        fig, ax = plt.subplots()
+        deepof.visuals.plot_enrichment(coords, soft_counts=soft_counts, exp_condition="CSDS", normalize=False,
+                                       add_stats=None, samples_max=samples_max, ax=ax)
+        heights = np.array([bar.get_height() for bar in ax.patches])
+        plt.close(fig)
+        return heights[np.isfinite(heights)]
+
+    def trend(samples_max):
+        fig, ax = plt.subplots()
+        deepof.visuals.plot_behavior_trends(
+            coords, soft_counts=soft_counts, behaviors_to_plot=["Cluster_0"], exp_condition="CSDS", N_time_bins=4,
+            normalize=False, samples_max=samples_max, ax=np.array([ax]), save=False)
+        values = np.concatenate([np.asarray(line.get_ydata(), dtype=float) for line in ax.lines])
+        plt.close(fig)
+        return np.nanmax(values)
+
+    whole, thinned = enrichment(100000), enrichment(33)
+    assert whole.max() > 0 and np.allclose(whole, thinned)
+    assert np.isclose(trend(100000), trend(40))
+
+    annotations = coords.supervised_annotation()
+    for key in annotations.keys():
+        annotations[key]["moving"] = 1.0
+    summary = lambda n: deepof.visuals_utils._return_supervised_summary(
+        coords, annotations, N_time_bins=1, samples_max=n, unit_time="frames", save_table=False)["moving [frames]"]
+    assert np.allclose(summary(200000), summary(10))

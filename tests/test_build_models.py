@@ -8,6 +8,8 @@ Testing module for deepof.clustering
 
 """
 
+import warnings
+import re
 import os
 import random
 
@@ -3062,3 +3064,55 @@ def test_short_windows_and_odd_latent_dim():
     decoder = deepof.clustering.models_new.TFMDecoderPT((12, 10), latent_dim=5, num_heads=8)
     assert decoder.layers[0].num_heads == 5  # largest divisor of 4 * 5 up to 8
     assert deepof.clustering.models_new.TFMDecoderPT((12, 10), latent_dim=8, num_heads=8).layers[0].num_heads == 8
+
+
+@pytest.mark.parametrize("model_name", ["vqvae", "vade", "contrastive"])
+def test_load_0_9_0_checkpoints(model_name, tmp_path):
+    """TCN models of deepof 0.9.0 (batch normalization layers bn1, bn2; no stored window length) load completely;
+    recurrent and transformer models, whose networks have changed, raise an error that says so."""
+    T, N, E = 30, 4, 3
+    adjacency = np.eye(N, k=1, dtype=np.float32) + np.eye(N, k=-1, dtype=np.float32)
+    spec = dict(model_name=model_name, x_shape=(T, N, 3), a_shape=(T, E, 1), adjacency_matrix=adjacency, latent_dim=4,
+                n_components=3, encoder_type="TCN", use_gnn=True, interaction_regularization=0.0)
+    kwargs = dict(input_shape=(T, N, 3), edge_feature_shape=(T, E, 1), adjacency_matrix=adjacency, latent_dim=4,
+                  encoder_type="TCN", legacy_tcn=True, input_layout="legacy")
+    if model_name == "contrastive":
+        kwargs["window_len"] = T // 2
+    else:
+        kwargs["n_components"] = 3
+    models = deepof.clustering.models_new
+    model = {"vqvae": models.VQVAEPT, "vade": models.VaDEPT, "contrastive": models.ContrastivePT}[model_name](**kwargs)
+    for block in model.modules():  # the TCN blocks of 0.9.0
+        if isinstance(block, models.TemporalBlockPT):
+            block.n1, block.n2 = (torch.nn.BatchNorm1d(block.conv2.out_channels, eps=1e-3) for _ in range(2))
+    window = T // 2 if model_name == "contrastive" else T
+    x, a = torch.randn(16, window, N, 3), torch.rand(16, window, E, 1)
+    model.train()
+    with torch.no_grad():
+        model.encoder(x, a)  # running statistics that differ from the initial ones
+        expected = model.eval().encoder(x, a)
+    state = {re.sub(r"(tcn\.blocks\.\d+)\.n([12])\.", r"\1.bn\2.", key): value for key, value in model.state_dict().items()
+             if key not in ("vq_layer.code_variance", "vq_layer.ema_count", "vq_layer.ema_sum")}
+    assert any(".bn1.running_mean" in key for key in state)
+    path = str(tmp_path / "old.pth")
+    torch.save(dict(state_dict=state, rebuild_spec=spec), path)
+
+    load = deepof.clustering.model_utils_new.load_model_from_ckpt
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded, _, _, report = load(path, device=torch.device("cpu"), print_info=False)
+    assert not report["missing"] and not report["unexpected"]
+    if model_name == "contrastive":
+        assert loaded.window_size == T // 2
+    with torch.no_grad():
+        embedding = loaded.encoder(x, a)
+        assert torch.equal(embedding, expected)
+        if model_name == "vqvae":  # soft counts of 0.9.0: normalized inverse squared distances
+            similarity = torch.cdist(embedding, loaded.vq_layer.codebook.T) ** -4.0
+            _, soft_counts = loaded.vq_layer(embedding, return_losses=False)
+            assert torch.allclose(soft_counts, similarity / similarity.sum(1, keepdim=True), atol=1e-3)
+
+    for encoder_type in ("recurrent", "transformer"):
+        torch.save(dict(state_dict=state, rebuild_spec={**spec, "encoder_type": encoder_type}), path)
+        with pytest.raises(RuntimeError, match="deepof 0.9.0"):
+            load(path, device=torch.device("cpu"), print_info=False)

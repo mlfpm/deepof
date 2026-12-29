@@ -806,3 +806,38 @@ def test_modularity_max_q_and_recluster_guards():
     assert set(soft_counts.keys()) == set(prun._tables.keys())
     with pytest.raises(NotImplementedError, match="invalid states"):
         deepof.post_hoc.get_contrastive_soft_counts(prun, embedding, states="xyz")
+
+
+@pytest.mark.parametrize("names", [["video_1", "video_2"], ["video_2", "video_10"], ["Test_5", "Test_8", "Test_13"]])
+def test_annotate_time_chunks_keeps_videos_together(monkeypatch, names):
+    """Features, labels and bin_info of a chunk come from the same video, also if the natural order of the videos
+    (video_2, video_10) is not the alphabetical one. Every video has its own feature value and its own cluster."""
+    from types import SimpleNamespace
+
+    n_frames, window, number = 200, 5, {name: i for i, name in enumerate(names)}
+    features = lambda: deepof.data.TableDict(
+        {k: pd.DataFrame({"f": np.full(n_frames, 10.0 * i + 1), "g": np.random.default_rng(i).normal(5, 0.1, n_frames)})
+         for k, i in number.items()}, typ="annotated", table_path="unused")
+    monkeypatch.setattr(deepof.post_hoc, "align_deepof_kinematics_with_unsupervised_labels", lambda *a, **k: features())
+    soft_counts = deepof.data.TableDict(
+        {k: np.eye(len(names))[np.full(n_frames - window + 1, i)] * 0.99 for k, i in number.items()},
+        typ="unsupervised_counts")
+    project = deepof.data.Coordinates.__new__(deepof.data.Coordinates)
+    project.__dict__.update(_very_large_project=False, _frame_rate=window, _animal_ids=[""], _tables=features(),
+                            _start_markers=None, _exp_conditions=None, _bit_precision=SimpleNamespace(dtype=np.float64))
+
+    stats, hard_counts, bin_info = deepof.post_hoc.annotate_time_chunks(
+        project, soft_counts, window_size=window, samples=100, min_confidence=0.5)
+    own = np.round((np.asarray(stats)[:, 0] - 1) / 10).astype(int)
+    assert np.array_equal(own, np.asarray(hard_counts))
+    assert np.array_equal(own, np.concatenate([np.full(len(v), number[k]) for k, v in bin_info.items()]))
+    for train, test in deepof.post_hoc.chunk_cv_splitter(stats, bin_info):
+        assert len(set(own[test])) == 1 and not set(own[test]) & set(own[train])
+
+
+def test_msm_with_unconnected_microstate():
+    """Microstate 2 only occurs at the start of the video: the MSM leaves it out, the others keep their own numbers."""
+    dtrajs = [np.r_[2, np.random.default_rng(0).choice([0, 1, 3, 4, 5], 3000)].astype(np.int32)]
+    fit = deepof.post_hoc._fit_pcca_memberships(dtrajs=dtrajs, lagtime=1, N_clusters_per_gate=2)
+    assert fit["active_syms"].tolist() == [0, 1, 3, 4, 5]
+    assert deepof.post_hoc._fit_msm_on_dtrajs(dtrajs, 1)["active"].tolist() == [0, 1, 3, 4, 5]

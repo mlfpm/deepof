@@ -20,6 +20,7 @@ Added
 
 Changed
 -------
+- Recurrent and transformer models of deepof 0.9.0 can not be loaded anymore (their networks have changed) and raise an error that says so. Models with a TCN encoder can be loaded.
 - Aligned end-to-end unsupervised defaults across preprocessing (``get_graph_dataset``), model training (``CommonFitCfg`` / ``TurtleTeacherCfg`` / ``ContrastiveCfg`` via ``resolve_model_configs``), and post-hoc clustering (``embedding_per_video``, ``cluster_number_selection``) to the finalized Contrastive + modularity recipe, and updated the tutorial notebooks and pretrained tutorial assets accordingly.
 - Updated graph encoder input layout to per-node time series (``input_layout="nodes"``) while preserving automatic ``"legacy"`` compatibility for 0.9.0 checkpoints.
 - Exposed additional TCN and contrastive training options via config dataclasses and ``train_deepof_model``; encoder and model name inputs are no longer case sensitive.
@@ -40,6 +41,13 @@ Removed
 
 Bug Fixes
 ---------
+- Tables and videos are paired by name instead of by sort order (``deepof.utils.pair_tables_and_videos``); names without a unique partner raise an error. Before, similar names (e.g. ``vid1`` and ``vid1_b``) could be swapped silently.
+- ``annotate_time_chunks`` (used for SHAP and the cluster detectors) combined the features of one video with the cluster labels of another if the natural order of the videos was not the alphabetical one (e.g. ``video_2``, ``video_10``), and its ``bin_info`` did not match the sampled chunks, so that cross-validation folds mixed videos.
+- Clusterings with a Markov state model assigned wrong microstates if a microstate was not connected to the others (e.g. if it only occurred at the start of a video).
+- ``plot_embedding_evaluation`` / ``return_embedding_evaluation`` with ``alignment_mode="any"`` (default) labelled windows about half a window too late.
+- Subsets of a project (``subset_experiments``) raise an error instead of overwriting the saved full project.
+- TCN models of deepof 0.9.0 lost their batch normalization layers when loaded and returned unrelated embeddings; they now give the same embeddings and soft counts as in 0.9.0.
+- Absolute behavior times in ``plot_enrichment``, ``plot_behavior_trends`` and ``return_supervised_summary`` were too short if the selected range exceeded ``samples_max`` frames (100,000 per video in ``plot_enrichment``).
 - Fixed ``filter_short_bouts`` (``min_bout_duration=None``) so boolean masks average over ``True`` bouts only instead of including ``False`` gaps.
 - Fixed ``mouse_in_roi`` so bodypart lists / ``"all"`` require all specified bodyparts to lie inside the same ROI rather than split across multiple ROIs, and fixed ``plot_heatmaps`` crashing when given a list of ROI numbers.
 - Fixed ``Coordinates.edit_arenas`` so projects are only saved when ``overwrite_old=True``, arena images update outside the per-key loop, and stored coordinate/distance/area tables are rescaled cleanly when arena scale changes.
