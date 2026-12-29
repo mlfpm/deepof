@@ -62,6 +62,33 @@ def _scale_and_save_arena_data(coordinates: Union[project, coordinates], arena_p
     )
 
 
+def check_display_for_arenas(arena: str, number_of_rois: int):
+    """Raises an error if arenas or ROIs have to be drawn by hand but no display is available.
+
+    Opening an OpenCV window without a display aborts the whole Python process on Linux ("Kernel died"), which cannot be
+    caught as an exception.
+
+    Args:
+        arena (str): Arena type (see get_arenas).
+        number_of_rois (int): Number of ROIs that have to be drawn.
+    """
+    if deepof.data.DISPLAY_AVAILABLE:
+        return
+    needed = []
+    if arena in ["polygonal-manual", "circular-manual"]:
+        needed.append("the arenas")
+    elif arena == "polygonal-autodetect":
+        needed.append("the reference arena")
+    if arena in ["polygonal-manual", "circular-manual", "polygonal-autodetect", "circular-autodetect"] and number_of_rois > 0:
+        needed.append(f"{number_of_rois} ROI(s) per video")
+    if needed:
+        raise RuntimeError(
+            f"No display available: {' and '.join(needed)} would have to be drawn by hand (arena='{arena}', "
+            f"number_of_rois={number_of_rois}). Create the project on a machine with a display, or load saved arenas and "
+            "ROIs of all videos with create(arena_path=<arena_data.pkl of such a project>)."
+        )
+
+
 def get_arenas(
     coordinates: Union[project, coordinates],
     arena: str,
@@ -115,6 +142,9 @@ def get_arenas(
         
 
     """    
+    if not test:
+        check_display_for_arenas(arena, number_of_rois)
+
     # if valid rois, arena parameters AND scales are given, these can be used for editing, otherwise start anew
     enable_automatic_detection = True
     if arena_params is not None and scales is not None:
@@ -309,13 +339,14 @@ def get_arenas(
                     return scales, arena_params, roi_dicts, video_resolution
 
 
-        # Load SAM 
-        segmentation_model = deepof.utils.load_precompiled_model(
-            segmentation_model_path,
-            download_path="https://datashare.mpcdf.mpg.de/s/GccLGXXZmw34f8o/download",
-            model_path=os.path.join("trained_models", "arena_segmentation","sam_vit_h_4b8939.pth"),
-            model_name="Arena segmentation model"
-            )                           
+        # Load SAM (2.4 GB, not needed if the arenas are given)
+        if enable_automatic_detection:
+            segmentation_model = deepof.utils.load_precompiled_model(
+                segmentation_model_path,
+                download_path="https://datashare.mpcdf.mpg.de/s/GccLGXXZmw34f8o/download",
+                model_path=os.path.join("trained_models", "arena_segmentation","sam_vit_h_4b8939.pth"),
+                model_name="Arena segmentation model"
+                )
         with tqdm(total=len(videos), desc=f"{'Detecting arenas':<{PROGRESS_BAR_FIXED_WIDTH}}", unit="arena") as pbar:
                 
             vid_idx = 0

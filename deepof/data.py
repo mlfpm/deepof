@@ -1020,7 +1020,7 @@ class Project:
         arena_path: str = None,
         debug: str = False,
         test: bool = False,
-        load_also_rois: bool = False
+        load_also_rois: bool = None
     ) -> np.array:
         """Return the arena as recognised from the videos.
 
@@ -1029,6 +1029,8 @@ class Project:
             arena_path: str, path to saved arena data, will try to load arena and ROI data if not None.
             debug (str): if True, saves intermediate results to disk
             test (bool): if True, runs the function in test mode
+            load_also_rois (bool): if True, the ROIs in arena_path are loaded as well, if False only the arenas. None
+                (default): asks the user, or loads them if no display is available (they could not be drawn either).
 
         Returns:
             arena (np.ndarray): arena parameters, as recognised from the videos. The shape depends on the arena type
@@ -1040,11 +1042,13 @@ class Project:
         skip_detection = False
         if arena_path is not None:
            
-            if not self.number_of_rois==0 and DISPLAY_AVAILABLE:
-                load_also_rois=deepof.custom_gui.confirm_action(
-                    f"Do you want to additionally load the saved ROIs?\n" 
-                    f"If you cancel, only the arenas get loaded." 
-                        ) 
+            if load_also_rois is None:
+                load_also_rois = self.number_of_rois > 0
+                if load_also_rois and DISPLAY_AVAILABLE:
+                    load_also_rois=deepof.custom_gui.confirm_action(
+                        f"Do you want to additionally load the saved ROIs?\n" 
+                        f"If you cancel, only the arenas get loaded." 
+                            ) 
             roi_dicts, arena_params, scales, video_resolution = self.load_arena_data(arena_path, load_also_rois=load_also_rois)
             
             # Update scales
@@ -1660,7 +1664,8 @@ class Project:
         Args:
             verbose (bool): If True, prints progress. Defaults to True.
             force (bool): If True, overwrites existing project. Defaults to False.
-            arena_path: str, path to saved arena data, will try to load arena and ROI data if not None.
+            arena_path: str, path to saved arena data, will try to load arena and ROI data if not None. Asks whether the
+                ROIs are loaded as well; without a display they are loaded if number_of_rois > 0.
             debug (bool): If True, saves arena detection images to disk. Defaults to False.
             test (bool): If True, creates the project in test mode (which, for example, bypasses any manual input). Defaults to False.
             _to_extend (coordinates): Coordinates object to extend with the current dataset. For internal usage only.
@@ -1669,6 +1674,10 @@ class Project:
             coordinates (coordinates): Deepof.Coordinates object containing the trajectories of all bodyparts.
 
         """
+        # Before anything is deleted or computed: arenas / ROIs that have to be drawn need a display
+        if arena_path is None and not test:
+            deepof.arena_utils.check_display_for_arenas(self.arena, self.number_of_rois)
+
         if verbose:
             print("Setting up project directories...")
 

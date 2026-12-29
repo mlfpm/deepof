@@ -211,6 +211,62 @@ def test_arena_loading(partial_save_data, load_also_rois, n_rois_to_load):
             rmtree(tmp_dir)
 
 
+def _fail(*args, **kwargs):
+    raise AssertionError("must not be called without a display")
+
+
+def test_create_with_saved_arenas_without_display(monkeypatch):
+    """Without a display, create(arena_path=...) loads the saved ROIs too: no dialog, no drawing, no segmentation model
+    (until 0.9.1 the window for drawing the ROIs aborted the Python process on Linux)."""
+    monkeypatch.setattr(deepof.data, "DISPLAY_AVAILABLE", False)
+    for name in ("get_arenas", "extract_polygonal_arena_coordinates"):
+        monkeypatch.setattr(deepof.arena_utils, name, _fail)
+    monkeypatch.setattr(deepof.custom_gui, "confirm_action", _fail)
+    monkeypatch.setattr(deepof.utils, "load_precompiled_model", _fail)
+
+    raw = make_project(arena="circular-autodetect", number_of_rois=2)
+    keys = list(raw.tables.keys())
+    arenas = {k: np.array([(108, 30), (539, 29), (533, 438), (104, 431), (100, 200)]) for k in keys}
+    rois = {k: {r: np.array([(110 + r, 40), (200, 40), (200, 100)]) for r in (1, 2)} for k in keys}
+    arena_file = os.path.join(raw.project_path, "_tmp_arena_no_display", "arena_data.pkl")
+    try:
+        raw.save_arena_data(arena_file, arena_params=arenas, roi_dicts=rois, scales={k: [279.5, 213.5, 420.0, 380] for k in keys},
+                            video_resolution={k: (480, 640) for k in keys})
+        coords = raw.create(force=True, arena_path=arena_file)
+        for k in keys:
+            assert list(coords._roi_dicts[k]) == [1, 2]
+            assert all(np.allclose(coords._roi_dicts[k][r], rois[k][r]) for r in (1, 2))
+            assert np.allclose(coords._arena_params[k], arenas[k])
+    finally:
+        if os.path.exists(os.path.dirname(arena_file)):
+            rmtree(os.path.dirname(arena_file))
+
+
+@pytest.mark.parametrize("arena, number_of_rois, needs_display", [
+    ("circular-autodetect", 0, False), ("circular-autodetect", 1, True), ("polygonal-autodetect", 0, True),
+    ("circular-manual", 0, True), ("polygonal-manual", 2, True),
+])
+def test_drawing_arenas_without_display(monkeypatch, arena, number_of_rois, needs_display):
+    """Arenas / ROIs to draw without a display: a clear error, before an existing project is deleted."""
+    monkeypatch.setattr(deepof.data, "DISPLAY_AVAILABLE", False)
+    if not needs_display:
+        deepof.arena_utils.check_display_for_arenas(arena, number_of_rois)
+        return
+    raw = make_project(arena=arena, number_of_rois=number_of_rois)
+    old_project = os.path.join(raw.project_path, raw.project_name)
+    os.makedirs(old_project, exist_ok=True)
+    try:
+        with pytest.raises(RuntimeError, match="No display available"):
+            raw.create(force=True)
+        assert os.path.exists(old_project)
+        with pytest.raises(RuntimeError, match="No display available"):  # e.g. a loaded arena file without ROIs
+            deepof.arena_utils.get_arenas(raw, arena, 380, number_of_rois, None, raw.video_path, raw.videos)
+        monkeypatch.setattr(deepof.data, "DISPLAY_AVAILABLE", True)
+        deepof.arena_utils.check_display_for_arenas(arena, number_of_rois)
+    finally:
+        rmtree(old_project)
+
+
 def test_start_markers():
 
     keys = ['test2', 'test']
