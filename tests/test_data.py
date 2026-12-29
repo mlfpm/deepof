@@ -242,6 +242,23 @@ def test_create_with_saved_arenas_without_display(monkeypatch):
             rmtree(os.path.dirname(arena_file))
 
 
+def test_create_with_saved_arenas_without_rois_and_display(monkeypatch):
+    """Without a display and without ROIs, saved arenas are enough for arena types that are drawn by hand."""
+    monkeypatch.setattr(deepof.data, "DISPLAY_AVAILABLE", False)
+    monkeypatch.setattr(deepof.arena_utils, "get_arenas", _fail)
+    raw = make_project(arena="circular-manual", number_of_rois=0)
+    keys = list(raw.tables.keys())
+    arena_file = os.path.join(raw.project_path, "_tmp_arena_no_rois", "arena_data.pkl")
+    try:
+        raw.save_arena_data(arena_file, arena_params={k: ((300, 230), (200, 200), 0) for k in keys}, roi_dicts=None,
+                            scales={k: [279.5, 213.5, 420.0, 380] for k in keys}, video_resolution={k: (480, 640) for k in keys})
+        coords = raw.create(force=True, arena_path=arena_file)
+        assert set(coords._arena_params) == set(keys)
+    finally:
+        if os.path.exists(os.path.dirname(arena_file)):
+            rmtree(os.path.dirname(arena_file))
+
+
 @pytest.mark.parametrize("arena, number_of_rois, needs_display", [
     ("circular-autodetect", 0, False), ("circular-autodetect", 1, True), ("polygonal-autodetect", 0, True),
     ("circular-manual", 0, True), ("polygonal-manual", 2, True),

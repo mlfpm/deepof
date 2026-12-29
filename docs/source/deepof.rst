@@ -164,6 +164,14 @@ deepof.clustering.models\_new module
    :undoc-members:
    :show-inheritance:
 
+deepof.clustering.target\_features module
+----------------------------
+
+.. automodule:: deepof.clustering.target_features
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 deepof.clustering.teacher\_model module
 ----------------------------
 

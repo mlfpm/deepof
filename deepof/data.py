@@ -1071,6 +1071,9 @@ class Project:
                 numpy_im = deepof.arena_utils.get_random_frame(video_path)
                 deepof.arena_utils.save_arena_image(numpy_im, scaled_arena_params[key], image_export_path, key+"_arena")
 
+            if self.number_of_rois == 0 and set(self.videos) <= set(scales) and not any(s is None for s in scales.values()):
+                skip_detection = True  # all arenas are loaded and no ROIs are wanted: nothing to draw
+
             if roi_dicts is not None:
                 
                 scaled_roi_dicts=deepof.arena_utils._scale_rois_to_pixel(roi_dicts,scales)

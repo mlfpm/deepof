@@ -1454,6 +1454,7 @@ def split_per_animal(coordinates: coordinates, tables: table_dict) -> Dict[str, 
     for animal, table_dict in split.items():
         table_dict._view_space = getattr(tables, "_view_space", False)
         table_dict._window_size = getattr(tables, "_window_size", None)
+        table_dict._view_layout = getattr(tables, "_view_layout", None)
         if votes_all is not None:
             table_dict._consensus_votes = {
                 k: votes_all[f"{k}{sep}{animal}"] for k in table_dict.keys() if f"{k}{sep}{animal}" in votes_all
